@@ -560,3 +560,61 @@ def test_tool_call_default_fork_is_protected(client):
         == 200
     )
     assert client.delete(f"/evaluators/{other['uuid']}", headers=h).status_code == 200
+
+
+def _live_output_config(client, headers, ev_uuid):
+    detail = client.get(f"/evaluators/{ev_uuid}", headers=headers).json()
+    live = next(v for v in detail["versions"] if v["uuid"] == detail["live_version_id"])
+    return live["output_config"]
+
+
+def test_a_rating_question_keeps_whether_to_show_its_option_numbers(client):
+    h = _signup(client)
+    resp = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "evaluator_type": "llm",
+            "output_type": "rating",
+            "version": {
+                "judge_model": "openai/gpt-4",
+                "system_prompt": "Judge urgency",
+                "output_config": {
+                    "scale": [
+                        {"value": 1, "name": "Not an emergency"},
+                        {"value": 2, "name": "Emergency"},
+                    ],
+                    "show_option_numbers": False,
+                },
+            },
+        },
+        headers=h,
+    )
+    assert resp.status_code == 200, resp.text
+    ev_uuid = resp.json()["uuid"]
+    assert _live_output_config(client, h, ev_uuid)["show_option_numbers"] is False
+
+    again = client.post(
+        f"/evaluators/{ev_uuid}/versions",
+        json={
+            "judge_model": "openai/gpt-4",
+            "system_prompt": "Judge urgency",
+            "output_config": {
+                "scale": [
+                    {"value": 1, "name": "Not an emergency"},
+                    {"value": 2, "name": "Emergency"},
+                ],
+                "show_option_numbers": True,
+            },
+            "make_live": True,
+        },
+        headers=h,
+    )
+    assert again.status_code == 200, again.text
+    assert _live_output_config(client, h, ev_uuid)["show_option_numbers"] is True
+
+
+def test_a_rating_question_that_says_nothing_stores_no_option_numbers_setting(client):
+    h = _signup(client)
+    _, ev_uuid, _ = _create_rating_evaluator(client, h)
+    assert _live_output_config(client, h, ev_uuid).get("show_option_numbers") is None
