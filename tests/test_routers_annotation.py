@@ -1488,12 +1488,14 @@ def test_list_versions_applies_binary_default_output_config(client):
     versions = client.get(f"/evaluators/{ev_uuid}/versions", headers=h).json()
     legacy = next(v for v in versions if v["system_prompt"] == "legacy")
     # output_config is typed as OutputConfig now, so each scale entry carries the
-    # optional description/color keys (null when unset) rather than being omitted.
+    # optional description/color keys, and the config its optional
+    # show_option_numbers, as null when unset rather than being omitted.
     assert legacy["output_config"] == {
         "scale": [
             {"value": True, "name": "Correct", "description": None, "color": None},
             {"value": False, "name": "Wrong", "description": None, "color": None},
-        ]
+        ],
+        "show_option_numbers": None,
     }
 
 
