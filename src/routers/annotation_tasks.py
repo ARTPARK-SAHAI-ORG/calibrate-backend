@@ -1491,7 +1491,8 @@ def _items_from_traces(
         response = output.get("response")
         tool_calls = output.get("tool_calls") or []
         tool_only = is_tool_call_trace(t)
-        if (not tool_only and not str(response or "").strip()) or (general and not t["input"].strip()):
+        # The same blank characters is_tool_call_trace ignores.
+        if (not tool_only and not (response or "").strip(" \t\n\r")) or (general and not t["input"].strip()):
             skipped.append(t["uuid"])
             continue
         given = t["input"] if general else [
@@ -1545,7 +1546,7 @@ def _items_from_traces(
     if not items:
         raise HTTPException(
             status_code=400,
-            detail="None of these traces has a reply or a tool call to label",
+            detail="None of these traces has anything to label",
         )
     return items, skipped
 

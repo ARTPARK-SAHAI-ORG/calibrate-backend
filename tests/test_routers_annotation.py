@@ -4940,7 +4940,6 @@ def test_trace_ids_build_conversation_items(client):
 
     items = _items_by_name(client, h, task_uuid)
     reply_item = items[reply["uuid"]]
-    assert all(turn["role"] != "system" for turn in reply_item["payload"]["chat_history"])
     assert reply_item["payload"] == {
         "name": reply["uuid"],
         "chat_history": [
@@ -5025,7 +5024,7 @@ def test_trace_ids_build_basic_agent_items_and_skip_empty_ones(client):
 
     only_empty = _add_traces(client, h, _task_of_type(client, h, "llm-general"), [empty["uuid"]])
     assert only_empty.status_code == 400
-    assert only_empty.json()["detail"] == "None of these traces has a reply or a tool call to label"
+    assert only_empty.json()["detail"] == "None of these traces has anything to label"
 
 
 def test_trace_ids_refusals(client):
