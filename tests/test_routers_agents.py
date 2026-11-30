@@ -1951,6 +1951,39 @@ def test_trace_variables_metadata_key_capped_at_trace_key_limit(client):
     assert _listed_trace_variables(client, h, agent_uuid, ev) == {"criteria": longest}
 
 
+_FIXED = "fixed:The agent must tell the caller to visit a health centre "
+
+
+def test_trace_variables_saves_a_fixed_value_and_it_makes_the_evaluator_eligible(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": _FIXED})
+    assert r.status_code == 200, r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {"criteria": _FIXED}
+    eligibility = client.get(
+        f"/agents/{agent_uuid}/trace-scoring-eligibility", headers=h
+    ).json()
+    assert [e["evaluator_uuid"] for e in eligibility["eligible"]] == [ev]
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        ("fixed:", "The fixed value for criteria is empty"),
+        ("fixed:  \n ", "The fixed value for criteria is empty"),
+        ("fixed:" + "v" * 10001, "The fixed value for criteria is longer than 10000 characters"),
+    ],
+)
+def test_trace_variables_refuses_a_blank_or_too_long_fixed_value(client, source, message):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": source})
+    assert r.status_code == 422, r.text
+    assert message in r.text
+    assert "Not a part of a trace" not in r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
 def test_trace_variables_rejects_a_variable_left_without_a_value(client):
     h = _signup(client)
     agent_uuid, _ = _agent_with_variable_evaluator(client, h)
@@ -2236,6 +2269,20 @@ def test_values_reads_each_trace_for_each_evaluator_in_request_order(client):
         },
         {"trace_id": with_comment, "evaluator_id": plain, "values": []},
     ]
+
+
+def test_values_returns_the_fixed_value_for_every_trace(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    _put_trace_variables(client, h, agent_uuid, ev, {"criteria": _FIXED})
+    traces = [_post_trace(client, h, agent_uuid), _post_trace(client, h, agent_uuid)]
+
+    r = _values(client, h, agent_uuid, traces, [ev])
+
+    assert r.status_code == 200, r.text
+    assert [item["values"] for item in r.json()["items"]] == [
+        [{"variable": "criteria", "source": _FIXED, "value": _FIXED[len("fixed:"):]}]
+    ] * 2
 
 
 def test_values_refuses_an_evaluator_unlinked_or_without_sources(client):

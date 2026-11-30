@@ -217,8 +217,9 @@ actions:
           Choose which part of a trace fills each variable of an evaluator linked
           to an agent, replacing any earlier choices. Each value is input,
           output.response, output.tool_calls, labels, conversation_id, message_id,
-          feedback.comment, or metadata.<key>. Traces are scored by the evaluator once every variable
-          has a value.
+          feedback.comment, metadata.<key>, or fixed:<value> for text typed once and
+          used unchanged for every trace. Traces are scored by the evaluator once every
+          variable has a value.
   - target: $.paths['/tests'].post
     update:
       x-speakeasy-group: tests

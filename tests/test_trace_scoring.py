@@ -849,6 +849,8 @@ _FULL_TRACE = {
         ("metadata.a.b", "dotted"),
         ("metadata.blank", None),
         ("metadata.absent", None),
+        ("fixed: Visit a health centre ", " Visit a health centre "),
+        ("fixed:metadata.expert_answer", "metadata.expert_answer"),
         ("unknown", None),
     ],
 )
@@ -909,6 +911,11 @@ def test_trace_variable_value_reads_absent_and_blank_as_none(trace, source):
         ("metadata." + "k" * 257, False),
         ("metadata.", False),
         ("metadata", False),
+        ("fixed:Visit a health centre", True),
+        ("fixed:" + "v" * 10000, True),
+        ("fixed:" + "v" * 10001, False),
+        ("fixed:", False),
+        ("fixed:  \n", False),
         ("output", False),
         ("", False),
     ],
@@ -934,6 +941,7 @@ def _mapped_pair(variables, mapping, *, prompt="Compare {{nurse_reply}}.", name=
         (["nurse_reply"], {}, False),
         (["nurse_reply"], {"nurse_reply": "metadata.expert_answer"}, True),
         (["nurse_reply", "ai_reply"], {"nurse_reply": "metadata.expert_answer"}, False),
+        (["nurse_reply"], {"nurse_reply": "fixed:Give fluids."}, True),
         ([], {}, True),
     ],
 )
@@ -945,6 +953,14 @@ def test_a_variable_with_no_mapping_is_what_disqualifies(variables, mapping, eli
     assert [r.reason for r in result.ineligible] == (
         [] if eligible else [ts.IneligibleReason.DECLARES_VARIABLES]
     )
+
+
+def test_a_fixed_value_reaches_every_trace_unchanged():
+    ev = {"uuid": "e", "trace_variables": {"criteria": "fixed:Tell them to visit a clinic"}}
+    for trace in ({}, _FULL_TRACE):
+        included, missing = ts.trace_evaluators(trace, [ev])
+        assert missing == []
+        assert included[0]["variable_values"] == {"criteria": "Tell them to visit a clinic"}
 
 
 def test_a_missing_mapping_key_reads_as_no_mapping():

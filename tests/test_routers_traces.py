@@ -1336,6 +1336,18 @@ def test_convert_stores_the_values_each_trace_holds(client):
     ]
 
 
+def test_convert_pins_a_fixed_value_on_every_test(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "fixed:Week 14"})
+    traces = [_post_trace(client, h, _payload(agent_id, _mid()))["uuid"] for _ in range(2)]
+
+    res = _convert(client, h, trace_ids=traces, type="response", evaluators=[mapped])
+    assert res.status_code == 200, res.text
+    assert _variable_values_by_test(res.json()["test_uuids"]) == [
+        {mapped: {"nurse": "Week 14"}}
+    ] * 2
+
+
 def test_convert_with_select_all_stores_the_values(client):
     h, agent_id = _signup_with_agent(client)
     mapped, _, first, second = _two_traces_with_mapped_evaluator(
@@ -4742,6 +4754,18 @@ def test_a_score_keeps_the_values_its_evaluator_was_given(client):
 
     _map_variables(client, h, agent_id, mapped, {"nurse": "conversation_id"})
     assert _values_by_evaluator(_scores_run(client, h, trace)) == expected
+
+
+def test_a_score_uses_a_fixed_value(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "fixed:Week 14"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(clean, mapped))["status"] == "completed"
+    assert _values_by_evaluator(_scores_run(client, h, trace)) == {
+        clean: None,
+        mapped: {"nurse": "Week 14"},
+    }
 
 
 def test_a_rescore_copies_the_values_of_the_scores_it_keeps(client):

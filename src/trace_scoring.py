@@ -107,9 +107,26 @@ TRACE_VARIABLE_SOURCES = (
 )
 METADATA_SOURCE_PREFIX = "metadata."
 MAX_METADATA_KEY_CHARS = 256
+# A value typed by the user, used unchanged for every trace.
+FIXED_SOURCE_PREFIX = "fixed:"
+MAX_FIXED_VALUE_CHARS = 10000
+
+
+def fixed_value_problem(source: str) -> str | None:
+    """Why a `fixed:` source cannot be used, or None when it can or is not one."""
+    if not source.startswith(FIXED_SOURCE_PREFIX):
+        return None
+    value = source[len(FIXED_SOURCE_PREFIX) :]
+    if not value.strip():
+        return "is empty"
+    if len(value) > MAX_FIXED_VALUE_CHARS:
+        return f"is longer than {MAX_FIXED_VALUE_CHARS} characters"
+    return None
 
 
 def is_trace_variable_source(source: str) -> bool:
+    if source.startswith(FIXED_SOURCE_PREFIX):
+        return fixed_value_problem(source) is None
     return source in TRACE_VARIABLE_SOURCES or (
         source.startswith(METADATA_SOURCE_PREFIX)
         and 0 < len(source) - len(METADATA_SOURCE_PREFIX) <= MAX_METADATA_KEY_CHARS
@@ -152,6 +169,8 @@ def trace_variable_value(trace: dict[str, Any], source: str) -> str | None:
         value = trace.get(source)
     elif source == "feedback.comment":
         value = ((trace.get("feedback") or {}).get("comment") or "").strip()
+    elif source.startswith(FIXED_SOURCE_PREFIX):
+        value = source[len(FIXED_SOURCE_PREFIX) :]
     elif is_trace_variable_source(source):
         key = source[len(METADATA_SOURCE_PREFIX) :]
         value = next(
