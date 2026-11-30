@@ -16,4 +16,6 @@ runs:
 
     - name: Install Speakeasy CLI
       shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: curl -fsSL https://go.speakeasy.com/cli-install.sh | sh
