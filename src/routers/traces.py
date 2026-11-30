@@ -1389,10 +1389,10 @@ def unfillable_evaluator_problem(
     if ev is None:
         return (
             f"Evaluator {evaluator} is not linked to {agent}. Link it and choose "
-            "which part of a trace fills each of its variables."
+            "which part of a trace or fixed value fills each of its variables."
         )
     return (
-        f"Evaluator {evaluator} has no part of a trace chosen on {agent} for: "
+        f"Evaluator {evaluator} has no part of a trace or fixed value chosen on {agent} for: "
         f"{', '.join(unset)}."
     )
 

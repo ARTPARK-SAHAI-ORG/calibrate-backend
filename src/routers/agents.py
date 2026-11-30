@@ -60,6 +60,7 @@ from db import (
 )
 from trace_scoring import (
     IneligibleReason,
+    fixed_value_problem,
     is_trace_variable_source,
     resolve_trace_scoring,
     trace_variable_value,
@@ -628,6 +629,9 @@ class EvaluatorLinkResponse(BaseModel):
 
 
 def _sources_are_trace_parts(value: Dict[str, str]) -> Dict[str, str]:
+    for name, source in value.items():
+        if problem := fixed_value_problem(source):
+            raise ValueError(f"The fixed value for {name} {problem}")
     bad = [source for source in value.values() if not is_trace_variable_source(source)]
     if bad:
         raise ValueError(f"Not a part of a trace: {', '.join(bad)}")
@@ -645,7 +649,8 @@ _TRACE_VARIABLES_DESCRIPTION = (
     "- `conversation_id`: the conversation ID sent with the trace\n"
     "- `message_id`: the message ID sent with the trace\n"
     "- `feedback.comment`: the comment given by the user along with the feedback for the trace\n"
-    "- `metadata.<key>`: the metadata entry with that key"
+    "- `metadata.<key>`: the metadata entry with that key\n"
+    "- `fixed:<value>`: the text after `fixed:`, used unchanged for every trace"
 )
 _TRACE_VARIABLES_EXAMPLE = {"nurse_reply": "metadata.expert_answer", "ai_reply": "output.response"}
 
@@ -1513,7 +1518,7 @@ def update_evaluator_trace_variables(
     if payload.trace_variables and unset:
         raise HTTPException(
             status_code=400,
-            detail=f"Choose a trace value for every variable. Missing: {', '.join(unset)}",
+            detail=f"Choose a part of the trace or a fixed value for every variable. Missing: {', '.join(unset)}",
         )
     set_agent_evaluator_trace_variables(
         agent_uuid, evaluator_uuid, payload.trace_variables
