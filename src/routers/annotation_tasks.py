@@ -247,7 +247,7 @@ class BulkCreateItemsResponse(BaseModel):
     )
     skipped_trace_ids: Optional[List[str]] = Field(
         None,
-        description="IDs of the traces left out because they have no reply or tool call to label, present only when you send `trace_ids`",
+        description="IDs of the traces left out because they hold nothing to label, present only when you send `trace_ids`",
     )
 
 
@@ -400,7 +400,7 @@ from routers.traces import (
     agent_evaluator_sources,
     traces_or_404,
 )
-from trace_scoring import trace_variable_value
+from trace_scoring import is_tool_call_trace, trace_variable_value
 from pagination import (
     OptionalPaginationParams,
     PaginatedResponse,
@@ -1489,16 +1489,16 @@ def _items_from_traces(
     for t in traces:
         output = t["output"] or {}
         response = output.get("response")
-        has_reply = isinstance(response, str) and bool(response.strip())
         tool_calls = output.get("tool_calls") or []
-        if (not has_reply and not tool_calls) or (general and not t["input"].strip()):
+        tool_only = is_tool_call_trace(t)
+        if (not tool_only and not str(response or "").strip()) or (general and not t["input"].strip()):
             skipped.append(t["uuid"])
             continue
         given = t["input"] if general else [
             turn for turn in t["input"] if turn.get("role") != "system"
         ]
         given_key, reply_key = ("input", "output") if general else ("chat_history", "agent_response")
-        if not has_reply:
+        if tool_only:
             item: Dict[str, Any] = {
                 given_key: given,
                 reply_key: "",
@@ -1535,8 +1535,8 @@ def _items_from_traces(
                 "payload": {"name": t["uuid"], **item},
                 "metadata": metadata[:MAX_METADATA_ENTRIES],
             }))
-        except ValidationError:
-            unfit.append(t["uuid"])
+        except ValidationError as e:
+            unfit.append(f'{t["uuid"]} ({e.errors()[0]["msg"]})')
     if unfit:
         raise HTTPException(
             status_code=400,

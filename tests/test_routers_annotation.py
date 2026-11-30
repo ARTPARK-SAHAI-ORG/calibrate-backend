@@ -4921,7 +4921,9 @@ def test_trace_ids_build_conversation_items(client):
     not_chosen = _unmapped_evaluator(client, h, agent_id, ["why"])
     task_uuid = _task_with(client, h, "llm", [filled, not_held, not_chosen])
 
-    reply = _post_trace(client, h, _payload(agent_id, _mid(), labels=["prod", "vip"]))
+    reply_trace = _payload(agent_id, _mid(), labels=["prod", "vip"])
+    assert reply_trace["input"][0]["role"] == "system"
+    reply = _post_trace(client, h, reply_trace)
     tool_only = _post_trace(
         client,
         h,
@@ -4938,6 +4940,7 @@ def test_trace_ids_build_conversation_items(client):
 
     items = _items_by_name(client, h, task_uuid)
     reply_item = items[reply["uuid"]]
+    assert all(turn["role"] != "system" for turn in reply_item["payload"]["chat_history"])
     assert reply_item["payload"] == {
         "name": reply["uuid"],
         "chat_history": [
@@ -5071,7 +5074,10 @@ def test_trace_ids_keep_tool_outputs_and_refuse_ones_too_long(client):
     too_long = with_tool_output("x" * 60_000)
     res = _add_traces(client, h, task_uuid, [too_long])
     assert res.status_code == 400
-    assert res.json()["detail"] == f"These traces cannot be turned into labelling items: {too_long}"
+    assert res.json()["detail"] == (
+        f"These traces cannot be turned into labelling items: {too_long} "
+        "(String should have at most 50000 characters)"
+    )
 
 
 def test_trace_ids_fill_basic_agent_variables_and_blank_unlinked_evaluators(client):
