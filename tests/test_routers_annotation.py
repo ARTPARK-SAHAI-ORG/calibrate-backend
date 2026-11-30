@@ -3764,6 +3764,41 @@ def test_unlinking_the_last_tool_call_evaluator_is_refused(client):
     assert resp.status_code == 200, resp.text
 
 
+def _task_without_evaluators(client, h):
+    return client.post(
+        "/annotation-tasks",
+        json={"name": f"tc-{uuid.uuid4().hex[:6]}", "type": "llm"},
+        headers=h,
+    ).json()["uuid"]
+
+
+def test_tool_call_items_go_into_a_task_with_no_evaluator(client):
+    h = _signup(client)["headers"]
+    task_uuid = _task_without_evaluators(client, h)
+
+    resp = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": _tool_call_payload("n1")}]},
+        headers=h,
+    )
+    assert resp.status_code == 200, resp.text
+    assert _tool_call_link_slugs(client, h, task_uuid) == ["default-tool-call-correctness"]
+
+
+def test_reply_items_still_need_an_evaluator_on_the_task(client):
+    h = _signup(client)["headers"]
+    task_uuid = _task_without_evaluators(client, h)
+
+    resp = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("n1")}]},
+        headers=h,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "Link at least one evaluator to this task before adding items"
+    assert _tool_call_links(client, h, task_uuid) == []
+
+
 def test_editing_an_item_into_a_tool_call_item_links_tool_call_correctness(client):
     h = _signup(client)["headers"]
     task_uuid = _llm_task(client, h, _llm_evaluator(client, h))

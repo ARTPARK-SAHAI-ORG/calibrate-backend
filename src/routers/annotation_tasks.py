@@ -1404,11 +1404,6 @@ def bulk_create_items(
     task = _ensure_owned_task(task_uuid, ctx.org_uuid)
     if not payload.items:
         raise HTTPException(status_code=400, detail="items must be non-empty")
-    if not get_evaluators_for_annotation_task(task_uuid):
-        raise HTTPException(
-            status_code=400,
-            detail="Link at least one evaluator to this task before adding items",
-        )
 
     payloads = [it.payload.model_dump(exclude_none=True) for it in payload.items]
     metadatas = [it.model_dump()["metadata"] for it in payload.items]
@@ -1490,6 +1485,12 @@ def bulk_create_items(
     if any(is_tool_call_row({"payload": p}) for p in payloads):
         ensure_tool_call_evaluator_on_tasks(
             ctx.org_uuid, [task_uuid], has_tool_call_items=True
+        )
+    # After the link above, so a batch of tool calls is enough on its own.
+    if not get_evaluators_for_annotation_task(task_uuid):
+        raise HTTPException(
+            status_code=400,
+            detail="Link at least one evaluator to this task before adding items",
         )
 
     annotator: Optional[Dict[str, Any]] = None
