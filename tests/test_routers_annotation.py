@@ -4868,3 +4868,234 @@ def test_evaluator_runs_lookup_by_item_uses_index():
             "ORDER BY er.id ASC"
         ).fetchall()
     assert "idx_evaluator_runs_item" in " ".join(row[3] for row in plan)
+
+
+# ---------------------------------------------------------------------------
+# Items from traces
+# ---------------------------------------------------------------------------
+
+from test_routers_traces import (  # noqa: E402
+    _create_agent,
+    _create_evaluator,
+    _general_payload,
+    _map_variables,
+    _mid,
+    _payload,
+    _post_trace,
+    _unmapped_evaluator,
+)
+
+
+def _task_with(client, h, task_type, evaluator_ids):
+    return client.post(
+        "/annotation-tasks",
+        json={
+            "name": f"tr-{uuid.uuid4().hex[:6]}",
+            "type": task_type,
+            "evaluator_ids": evaluator_ids,
+        },
+        headers=h,
+    ).json()["uuid"]
+
+
+def _add_traces(client, h, task_uuid, trace_ids, **extra):
+    return client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"trace_ids": trace_ids, **extra},
+        headers=h,
+    )
+
+
+def _items_by_name(client, h, task_uuid):
+    items = client.get(f"/annotation-tasks/{task_uuid}/items", headers=h).json()
+    return {it["payload"]["name"]: it for it in items}
+
+
+def test_trace_ids_build_conversation_items(client):
+    h = _signup(client)["headers"]
+    agent_id = _create_agent(client, h)["uuid"]
+    filled = _unmapped_evaluator(client, h, agent_id, ["criteria"])
+    _map_variables(client, h, agent_id, filled, {"criteria": "output.response"})
+    not_held = _unmapped_evaluator(client, h, agent_id, ["note"])
+    _map_variables(client, h, agent_id, not_held, {"note": "metadata.missing_key"})
+    not_chosen = _unmapped_evaluator(client, h, agent_id, ["why"])
+    task_uuid = _task_with(client, h, "llm", [filled, not_held, not_chosen])
+
+    reply = _post_trace(client, h, _payload(agent_id, _mid(), labels=["prod", "vip"]))
+    tool_only = _post_trace(
+        client,
+        h,
+        _payload(
+            agent_id,
+            _mid(),
+            output={"tool_calls": [{"tool": "book", "arguments": {"id": 1}, "output": {"ok": True}}]},
+        ),
+    )
+    res = _add_traces(client, h, task_uuid, [reply["uuid"], tool_only["uuid"], reply["uuid"]])
+    assert res.status_code == 200, res.text
+    assert res.json()["count"] == 2
+    assert res.json()["skipped_trace_ids"] == []
+
+    items = _items_by_name(client, h, task_uuid)
+    reply_item = items[reply["uuid"]]
+    assert reply_item["payload"] == {
+        "name": reply["uuid"],
+        "chat_history": [
+            {"role": "user", "content": "When is my daughter's next vaccination?"},
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "output-tool-call-0",
+                    "type": "function",
+                    "function": {"name": "get_schedule", "arguments": '{"child_age_weeks":14}'},
+                }],
+            },
+        ],
+        "agent_response": "Aapki beti ka agla vaccination 14 weeks pe hai.",
+        "evaluator_variables": {
+            filled: {"criteria": "Aapki beti ka agla vaccination 14 weeks pe hai."},
+            not_held: {"note": ""},
+            not_chosen: {"why": ""},
+        },
+    }
+    assert reply_item["metadata"] == [
+        {"key": "gen_ai.request.model", "value": "gpt-4"},
+        {"key": "conversation_id", "value": "conv-1"},
+        {"key": "message_id", "value": reply["message_id"]},
+        {"key": "labels", "value": "prod, vip"},
+    ]
+    assert items[tool_only["uuid"]]["payload"] == {
+        "name": tool_only["uuid"],
+        "chat_history": [
+            {"role": "user", "content": "When is my daughter's next vaccination?"},
+        ],
+        "agent_response": "",
+        "expected_tool_calls": [],
+        "actual_tool_calls": [{"tool": "book", "arguments": {"id": 1}, "output": {"ok": True}}],
+    }
+    assert any(e["evaluator_type"] == "tool-call" for e in _task_evaluators(client, h, task_uuid))
+
+    again = _add_traces(client, h, task_uuid, [reply["uuid"]])
+    assert again.status_code == 409
+    assert again.json()["detail"]["code"] == "ITEM_NAME_CONFLICT"
+    assert again.json()["detail"]["conflicting_names"] == [reply["uuid"]]
+
+
+def test_trace_ids_build_basic_agent_items_and_skip_empty_ones(client):
+    h = _signup(client)["headers"]
+    agent_id = _create_agent(client, h, interaction_type="general")["uuid"]
+    task_uuid = _task_of_type(client, h, "llm-general")
+    reply = _post_trace(client, h, _general_payload(agent_id, _mid(), conversation_id=None))
+    tool_only = _post_trace(
+        client,
+        h,
+        _general_payload(
+            agent_id, _mid(), conversation_id=None, output={"tool_calls": [{"tool": "book"}]}
+        ),
+    )
+    empty = _post_trace(client, h, _general_payload(agent_id, _mid()))
+    _run_sql(
+        "UPDATE traces SET output = ? WHERE uuid = ?",
+        '{"response": "  ", "tool_calls": []}',
+        empty["uuid"],
+    )
+
+    res = _add_traces(client, h, task_uuid, [reply["uuid"], tool_only["uuid"], empty["uuid"]])
+    assert res.status_code == 200, res.text
+    assert res.json()["skipped_trace_ids"] == [empty["uuid"]]
+    items = _items_by_name(client, h, task_uuid)
+    assert set(items) == {reply["uuid"], tool_only["uuid"]}
+    prompt = "Summarize the vaccination schedule for a 14-week-old."
+    assert items[reply["uuid"]]["payload"] == {
+        "name": reply["uuid"],
+        "input": prompt,
+        "output": "Aapki beti ka agla vaccination 14 weeks pe hai.",
+        "evaluator_variables": {},
+    }
+    assert items[tool_only["uuid"]]["payload"] == {
+        "name": tool_only["uuid"],
+        "input": prompt,
+        "output": "",
+        "actual_tool_calls": [{"tool": "book"}],
+        "expected_tool_calls": [],
+    }
+
+    only_empty = _add_traces(client, h, _task_of_type(client, h, "llm-general"), [empty["uuid"]])
+    assert only_empty.status_code == 400
+    assert only_empty.json()["detail"] == "None of these traces has a reply or a tool call to label"
+
+
+def test_trace_ids_refusals(client):
+    h = _signup(client)["headers"]
+    conversation = _post_trace(client, h, _payload(_create_agent(client, h)["uuid"], _mid()))
+    task_uuid = _task_of_type(client, h, "llm-general")
+
+    wrong_kind = _add_traces(client, h, task_uuid, [conversation["uuid"]])
+    assert wrong_kind.status_code == 400
+    assert conversation["uuid"] in wrong_kind.json()["detail"]
+
+    missing = _add_traces(client, h, task_uuid, [conversation["uuid"], NONEXISTENT_UUID])
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["trace_ids"] == [NONEXISTENT_UUID]
+
+    both = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"trace_ids": [conversation["uuid"]], "items": []},
+        headers=h,
+    )
+    assert both.status_code == 422
+    assert _add_traces(
+        client, h, task_uuid, [conversation["uuid"]], annotator_id=NONEXISTENT_UUID
+    ).status_code == 422
+    assert client.get(f"/annotation-tasks/{task_uuid}/items", headers=h).json() == []
+
+
+def test_trace_ids_keep_tool_outputs_and_refuse_ones_too_long(client):
+    h = _signup(client)["headers"]
+    agent_id = _create_agent(client, h)["uuid"]
+    task_uuid = _task_of_type(client, h, "llm")
+
+    def with_tool_output(output):
+        calls = [{"tool": "get_schedule", "arguments": {}, "output": output}]
+        trace = _payload(agent_id, _mid(), output={"response": "At 14 weeks.", "tool_calls": calls})
+        return _post_trace(client, h, trace)["uuid"]
+
+    kept = with_tool_output({"weeks": 14})
+    assert _add_traces(client, h, task_uuid, [kept]).status_code == 200
+    assert _items_by_name(client, h, task_uuid)[kept]["payload"]["chat_history"][-1] == {
+        "role": "tool",
+        "tool_call_id": "output-tool-call-0",
+        "content": '{"weeks":14}',
+    }
+
+    too_long = with_tool_output("x" * 60_000)
+    res = _add_traces(client, h, task_uuid, [too_long])
+    assert res.status_code == 400
+    assert res.json()["detail"] == f"These traces cannot be turned into labelling items: {too_long}"
+
+
+def test_trace_ids_fill_basic_agent_variables_and_blank_unlinked_evaluators(client):
+    h = _signup(client)["headers"]
+    agent_id = _create_agent(client, h, interaction_type="general")["uuid"]
+    variables = [{"name": "criteria", "description": "What to judge"}]
+    linked = _create_evaluator(client, h, "llm-general", variables)["uuid"]
+    client.post(f"/agents/{agent_id}/evaluators", json={"evaluator_ids": [linked]}, headers=h)
+    _map_variables(client, h, agent_id, linked, {"criteria": "output.response"})
+    unlinked = _create_evaluator(client, h, "llm-general", variables)["uuid"]
+    task_uuid = _task_with(client, h, "llm-general", [linked, unlinked])
+    trace = _post_trace(client, h, _general_payload(agent_id, _mid()))
+
+    assert _add_traces(client, h, task_uuid, [trace["uuid"]]).status_code == 200
+    assert _items_by_name(client, h, task_uuid)[trace["uuid"]]["payload"]["evaluator_variables"] == {
+        linked: {"criteria": "Aapki beti ka agla vaccination 14 weeks pe hai."},
+        unlinked: {"criteria": ""},
+    }
+
+
+def test_trace_ids_refused_for_speech_tasks(client):
+    h = _signup(client)["headers"]
+    trace = _post_trace(client, h, _payload(_create_agent(client, h)["uuid"], _mid()))
+    task_uuid = _task_with(client, h, "tts", [_tts_evaluator(client, h)["uuid"]])
+    res = _add_traces(client, h, task_uuid, [trace["uuid"]])
+    assert res.status_code == 400
+    assert res.json()["detail"] == "Traces can only be added to llm and llm-general tasks"

@@ -1,9 +1,10 @@
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Set, Tuple, Union
 from fastapi import APIRouter, HTTPException, Depends, Path, Query
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing import Literal
 
+import json
 import logging
 import secrets
 
@@ -64,6 +65,7 @@ from db import (
     clear_evaluator_runs_for_job,
     create_evaluator_runs,
     get_evaluator_versions,
+    get_evaluator_versions_by_uuids,
 )
 from annotation_eval_runner import (
     ANNOTATION_EVAL_JOB_TYPE,
@@ -243,6 +245,10 @@ class BulkCreateItemsResponse(BaseModel):
         None,
         description="ID of the evaluator-run job that holds the scores you provided, present only when you send `evaluator_results` with the items",
     )
+    skipped_trace_ids: Optional[List[str]] = Field(
+        None,
+        description="IDs of the traces left out because they have no reply or tool call to label, present only when you send `trace_ids`",
+    )
 
 
 class BulkUpdateItemsResponse(BaseModel):
@@ -385,12 +391,16 @@ from org_scope import ensure_owned_evaluator
 from routers.api_keys import _to_utc_iso
 from routers.org_limits import enforce_max_rows_per_eval
 from routers.traces import (
+    MAX_CONVERT_TRACES,
     MAX_METADATA_ENTRIES,
     TraceMetadataEntry,
     TraceToolCall,
     TraceTurn,
     _stored_time,
+    agent_evaluator_sources,
+    traces_or_404,
 )
+from trace_scoring import trace_variable_value
 from pagination import (
     OptionalPaginationParams,
     PaginatedResponse,
@@ -1070,16 +1080,32 @@ class AnnotationItemPayload(BaseModel):
 
 
 class BulkItemsRequest(BaseModel):
-    items: List[AnnotationItemPayload] = Field(
-        description="Items to insert. Insertion order is preserved"
+    items: Optional[List[AnnotationItemPayload]] = Field(
+        None,
+        description="Items to insert. Insertion order is preserved. Send this or `trace_ids`, not both",
+    )
+    trace_ids: Optional[List[str]] = Field(
+        None,
+        min_length=1,
+        max_length=MAX_CONVERT_TRACES,
+        description="IDs of the traces to add, one item per trace. An `llm` task takes traces from conversation agents and an `llm-general` task takes traces from basic agents. Send this or `items`, not both",
+        examples=[[_EXAMPLE_ID]],
     )
     annotator_id: Optional[str] = Field(
         None,
         min_length=36,
         max_length=36,
-        description="Annotator these initial annotations belong to. Required when any item carries annotations",
+        description="Annotator these initial annotations belong to. Required when any item carries annotations. Not allowed with `trace_ids`",
         examples=[_EXAMPLE_ID],
     )
+
+    @model_validator(mode="after")
+    def _items_or_trace_ids(self):
+        if (self.items is None) == (self.trace_ids is None):
+            raise ValueError("Send either `items` or `trace_ids`")
+        if self.trace_ids is not None and self.annotator_id is not None:
+            raise ValueError("`annotator_id` cannot be sent with `trace_ids`")
+        return self
 
 
 @router.get("/{task_uuid}/items", summary="List task items")
@@ -1391,6 +1417,139 @@ def _store_evaluator_results(
     }
 
 
+def _tool_calls_as_turns(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Output tool calls as OpenAI-format assistant and tool turns, so a reply
+    item keeps the calls made before it in its conversation."""
+    turns: List[Dict[str, Any]] = []
+    for i, call in enumerate(tool_calls):
+        call_id = f"output-tool-call-{i}"
+        turns.append({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": call["tool"],
+                    "arguments": json.dumps(call.get("arguments") or {}, separators=(",", ":"), ensure_ascii=False),
+                },
+            }],
+        })
+        output = call.get("output")
+        if output is not None:
+            turns.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": output if isinstance(output, str) else json.dumps(output, separators=(",", ":"), ensure_ascii=False),
+            })
+    return turns
+
+
+def _items_from_traces(
+    task: Dict[str, Any], org_uuid: str, trace_ids: List[str]
+) -> Tuple[List[AnnotationItemPayload], List[str]]:
+    """One item per trace that has a reply or tool calls, and the IDs of the
+    traces that have neither."""
+    general = task["type"] == "llm-general"
+    if task["type"] not in ("llm", "llm-general"):
+        raise HTTPException(
+            status_code=400,
+            detail="Traces can only be added to llm and llm-general tasks",
+        )
+    traces = traces_or_404(org_uuid, trace_ids)
+    wrong_kind = [
+        t["uuid"] for t in traces if isinstance(t["input"], str) != general
+    ]
+    if wrong_kind:
+        agent_kind = "basic agents" if general else "conversation agents"
+        raise HTTPException(
+            status_code=400,
+            detail=f"This task takes traces from {agent_kind} only. These traces do not fit: {', '.join(wrong_kind)}",
+        )
+
+    evaluators = get_evaluators_for_annotation_task(task["uuid"])
+    versions = get_evaluator_versions_by_uuids(
+        [e["live_version_id"] for e in evaluators if e.get("live_version_id")]
+    )
+    declared = {
+        e["uuid"]: names
+        for e in evaluators
+        if (names := [
+            v["name"]
+            for v in (versions.get(e.get("live_version_id") or "") or {}).get("variables") or []
+        ])
+    }
+    sources_by_agent = {
+        agent_id: agent_evaluator_sources(agent_id, list(declared))[0]
+        for agent_id in dict.fromkeys(t["agent_id"] for t in traces)
+    } if declared else {}
+
+    items: List[AnnotationItemPayload] = []
+    skipped: List[str] = []
+    unfit: List[str] = []
+    for t in traces:
+        output = t["output"] or {}
+        response = output.get("response")
+        has_reply = isinstance(response, str) and bool(response.strip())
+        tool_calls = output.get("tool_calls") or []
+        if (not has_reply and not tool_calls) or (general and not t["input"].strip()):
+            skipped.append(t["uuid"])
+            continue
+        given = t["input"] if general else [
+            turn for turn in t["input"] if turn.get("role") != "system"
+        ]
+        given_key, reply_key = ("input", "output") if general else ("chat_history", "agent_response")
+        if not has_reply:
+            item: Dict[str, Any] = {
+                given_key: given,
+                reply_key: "",
+                "expected_tool_calls": [],
+                "actual_tool_calls": tool_calls,
+            }
+        else:
+            sources = sources_by_agent.get(t["agent_id"], {})
+            item = {
+                given_key: given if general else given + _tool_calls_as_turns(tool_calls),
+                reply_key: response,
+                "evaluator_variables": {
+                    ev_id: {
+                        name: (
+                            trace_variable_value(t, source)
+                            if (source := sources.get(ev_id, {}).get(name))
+                            else None
+                        ) or ""
+                        for name in names
+                    }
+                    for ev_id, names in declared.items()
+                },
+            }
+        metadata = list(t["metadata"] or [])
+        metadata += [
+            {"key": key, "value": t[key]}
+            for key in ("conversation_id", "message_id")
+            if t[key]
+        ]
+        if t["labels"]:
+            metadata.append({"key": "labels", "value": ", ".join(t["labels"])})
+        try:
+            items.append(AnnotationItemPayload.model_validate({
+                "payload": {"name": t["uuid"], **item},
+                "metadata": metadata[:MAX_METADATA_ENTRIES],
+            }))
+        except ValidationError:
+            unfit.append(t["uuid"])
+    if unfit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"These traces cannot be turned into labelling items: {', '.join(unfit)}",
+        )
+    if not items:
+        raise HTTPException(
+            status_code=400,
+            detail="None of these traces has a reply or a tool call to label",
+        )
+    return items, skipped
+
+
 @router.post("/{task_uuid}/items", response_model=BulkCreateItemsResponse, response_model_exclude_none=True, summary="Bulk create items", tags=["Public API"])
 def bulk_create_items(
     task_uuid: str = Path(
@@ -1402,6 +1561,11 @@ def bulk_create_items(
 ):
     """Bulk-create annotation items in a task, optionally seeding human annotations"""
     task = _ensure_owned_task(task_uuid, ctx.org_uuid)
+    skipped_trace_ids: Optional[List[str]] = None
+    if payload.trace_ids is not None:
+        payload.items, skipped_trace_ids = _items_from_traces(
+            task, ctx.org_uuid, payload.trace_ids
+        )
     if not payload.items:
         raise HTTPException(status_code=400, detail="items must be non-empty")
 
@@ -1689,6 +1853,7 @@ def bulk_create_items(
     return {
         "item_ids": new_uuids,
         "count": len(new_uuids),
+        "skipped_trace_ids": skipped_trace_ids,
         **_store_evaluator_results(
             task_uuid, ctx, resolved_results, item_uuid_by_index, payloads, metadatas
         ),
