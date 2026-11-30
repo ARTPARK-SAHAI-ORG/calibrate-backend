@@ -1487,7 +1487,8 @@ def bulk_create_items(
             ctx.org_uuid, [task_uuid], has_tool_call_items=True
         )
     # After the link above, so a batch of tool calls is enough on its own.
-    if not get_evaluators_for_annotation_task(task_uuid):
+    task_evaluators = get_evaluators_for_annotation_task(task_uuid)
+    if not task_evaluators:
         raise HTTPException(
             status_code=400,
             detail="Link at least one evaluator to this task before adding items",
@@ -1500,9 +1501,7 @@ def bulk_create_items(
         if not annotator or annotator.get("org_uuid") != ctx.org_uuid:
             # 404 (not 403) — avoid leaking existence
             raise HTTPException(status_code=404, detail="Annotator not found")
-        linked_evaluator_ids = {
-            e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)
-        }
+        linked_evaluator_ids = {e["uuid"] for e in task_evaluators}
         for idx, it in enumerate(items_with_annotations):
             if not isinstance(it.annotations, dict):
                 raise HTTPException(
