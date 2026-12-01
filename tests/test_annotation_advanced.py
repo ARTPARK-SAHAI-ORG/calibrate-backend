@@ -385,3 +385,45 @@ def test_public_labelling_routes_show_the_metadata_frozen_at_job_creation(client
     view = client.get(f"/public/annotation-jobs/view/{view_token}")
     assert view.status_code == 200
     assert view.json()["items"][0]["metadata"] == original
+
+
+def test_public_labelling_form_carries_whether_a_rating_question_shows_its_numbers(client):
+    h = _signup(client)["headers"]
+    ev = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "evaluator_type": "llm",
+            "output_type": "rating",
+            "version": {
+                "judge_model": "openai/gpt-4",
+                "system_prompt": "Judge urgency",
+                "output_config": {
+                    "scale": [
+                        {"value": 1, "name": "Not an emergency"},
+                        {"value": 2, "name": "Emergency"},
+                    ],
+                    "show_option_numbers": False,
+                },
+            },
+        },
+        headers=h,
+    )
+    assert ev.status_code == 200, ev.text
+    task_uuid = _create_task(client, h, ev.json())
+    annotator = _create_annotator(client, h)
+    item_id = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("i1")}]},
+        headers=h,
+    ).json()["item_ids"][0]
+    job = client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [annotator["uuid"]], "item_ids": [item_id]},
+        headers=h,
+    ).json()["jobs"][0]
+
+    form = client.get(f"/public/annotation-jobs/{job['public_token']}")
+    assert form.status_code == 200, form.text
+    rating = next(e for e in form.json()["evaluators"] if e["uuid"] == ev.json()["uuid"])
+    assert rating["output_config"]["show_option_numbers"] is False
