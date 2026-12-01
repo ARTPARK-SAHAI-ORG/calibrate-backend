@@ -6167,6 +6167,8 @@ def _validate_output(output_type: str, output_config: Optional[Dict[str, Any]]) 
         )
     if scale is not None and not isinstance(scale, list):
         raise ValueError("output_config.scale must be a list")
+    if output_config.get("show_option_numbers") is not None and output_type != "rating":
+        raise ValueError("output_config.show_option_numbers applies to rating evaluators only")
 
 
 VALID_EVALUATOR_TYPES = ("tts", "stt", "llm", "llm-general", "conversation", "tool-call")

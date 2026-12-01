@@ -147,7 +147,7 @@ class OutputConfig(BaseModel):
     )
     show_option_numbers: Optional[bool] = Field(
         None,
-        description="Whether annotators see each row's number beside its label on the labelling form. Omit to show them",
+        description="Whether annotators see each row's number beside its label on the labelling form. Rating evaluators only. Omit to show them",
     )
 
 

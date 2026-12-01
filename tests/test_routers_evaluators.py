@@ -618,3 +618,43 @@ def test_a_rating_question_that_says_nothing_stores_no_option_numbers_setting(cl
     h = _signup(client)
     _, ev_uuid, _ = _create_rating_evaluator(client, h)
     assert _live_output_config(client, h, ev_uuid).get("show_option_numbers") is None
+
+
+def test_a_binary_question_cannot_carry_the_option_numbers_setting(client):
+    h = _signup(client)
+    version = {
+        "judge_model": "openai/gpt-4",
+        "system_prompt": "Judge correctness",
+        "output_config": {"show_option_numbers": False},
+    }
+    refused = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "evaluator_type": "llm",
+            "output_type": "binary",
+            "version": version,
+        },
+        headers=h,
+    )
+    assert refused.status_code == 400
+    assert "rating evaluators only" in refused.json()["detail"]
+
+    created = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "evaluator_type": "llm",
+            "output_type": "binary",
+            "version": {**version, "output_config": None},
+        },
+        headers=h,
+    )
+    assert created.status_code == 200, created.text
+    again = client.post(
+        f"/evaluators/{created.json()['uuid']}/versions",
+        json={**version, "make_live": True},
+        headers=h,
+    )
+    assert again.status_code == 400
+    assert "rating evaluators only" in again.json()["detail"]
