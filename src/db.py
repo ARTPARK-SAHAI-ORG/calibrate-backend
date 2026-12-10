@@ -10868,6 +10868,27 @@ def get_annotations_for_slots(
         return [_parse_annotation_row(r) for r in cursor.fetchall()]
 
 
+def _without_flagged_judgements(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop an annotator's evaluator answers on items they flagged as unratable,
+    so agreement and metrics never count them. Rows arrive oldest first, so the
+    latest row-level entry decides whether the item is still flagged."""
+    flagged: Dict[tuple, bool] = {}
+    for r in rows:
+        if r.get("evaluator_id") is None:
+            value = r.get("value")
+            flagged[(r["item_id"], r["annotator_id"])] = (
+                isinstance(value, dict) and value.get("cannot_rate") is True
+            )
+    if not any(flagged.values()):
+        return rows
+    return [
+        r
+        for r in rows
+        if r.get("evaluator_id") is None
+        or not flagged.get((r["item_id"], r["annotator_id"]))
+    ]
+
+
 def get_annotations_for_task(
     task_id: str,
     since: Optional[str] = None,
@@ -10909,7 +10930,9 @@ def get_annotations_for_task(
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(query, params)
-        return [_parse_annotation_row(r) for r in cursor.fetchall()]
+        return _without_flagged_judgements(
+            [_parse_annotation_row(r) for r in cursor.fetchall()]
+        )
 
 
 def get_annotations_for_org(
@@ -10943,7 +10966,9 @@ def get_annotations_for_org(
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(query, params)
-        return [_parse_annotation_row(r) for r in cursor.fetchall()]
+        return _without_flagged_judgements(
+            [_parse_annotation_row(r) for r in cursor.fetchall()]
+        )
 
 
 def get_annotations_for_tasks(task_ids: List[str]) -> List[Dict[str, Any]]:
@@ -10972,7 +10997,9 @@ def get_annotations_for_tasks(task_ids: List[str]) -> List[Dict[str, Any]]:
             """,
             tuple(task_ids),
         )
-        return [_parse_annotation_row(r) for r in cursor.fetchall()]
+        return _without_flagged_judgements(
+            [_parse_annotation_row(r) for r in cursor.fetchall()]
+        )
 
 
 def get_evaluators_for_annotation_task(task_id: str) -> List[Dict[str, Any]]:

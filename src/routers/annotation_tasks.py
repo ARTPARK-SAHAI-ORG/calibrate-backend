@@ -350,6 +350,10 @@ class TaskSummaryResponse(BaseModel):
         default=None,
         description="Annotator comments, keyed by item ID",
     )
+    cannot_rate_items: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Items an annotator flagged as wrong or impossible to rate, keyed by item ID then annotator ID, each with the reason given",
+    )
     pagination: PaginationMeta = Field(
         description="Where this page sits in the full item list"
     )
@@ -424,6 +428,7 @@ _SummaryProjection = make_projection_params(
         "evaluators[].versions[].output_config",
         "evaluators[].versions[].variables",
         "item_comments",
+        "cannot_rate_items",
     ]
 )
 from annotation_metrics import (
@@ -3283,6 +3288,7 @@ def task_summary(
     # per-evaluator path — the per-item filter is applied later, only to
     # the response block.
     all_item_comments: Dict[str, Dict[str, str]] = {}
+    all_item_flags: Dict[str, Dict[str, str]] = {}
     for a in annotations:
         annotator_id = a.get("annotator_id")
         ev_id = a.get("evaluator_id")
@@ -3296,6 +3302,14 @@ def task_summary(
                 raw = value.get("comment")
                 if isinstance(raw, str) and raw:
                     comment = raw
+                if value.get("cannot_rate") is True:
+                    all_item_flags.setdefault(a_item_id, {})[annotator_id] = str(
+                        value.get("cannot_rate_reason") or ""
+                    )
+                else:
+                    all_item_flags.get(a_item_id, {}).pop(annotator_id, None)
+            else:
+                all_item_flags.get(a_item_id, {}).pop(annotator_id, None)
             if comment is not None:
                 all_item_comments.setdefault(a_item_id, {})[annotator_id] = comment
             else:
@@ -3317,6 +3331,7 @@ def task_summary(
     annotator_ids = list(
         {key[2] for key in latest_ann.keys()}
         | {aid for cells in all_item_comments.values() for aid in cells.keys()}
+        | {aid for cells in all_item_flags.values() for aid in cells.keys()}
     )
     annotator_rows = get_annotators_by_uuids(annotator_ids)
     annotators: List[Dict[str, Any]] = [
@@ -3612,6 +3627,16 @@ def task_summary(
         if surviving_cells:
             item_comments[cmt_item_id] = surviving_cells
 
+    cannot_rate_items: Dict[str, Dict[str, str]] = {}
+    for flag_item_id, cells in all_item_flags.items():
+        if flag_item_id not in paged_item_ids:
+            continue
+        surviving_flags = {
+            aid: reason for aid, reason in cells.items() if aid in surviving_annotator_ids
+        }
+        if surviving_flags:
+            cannot_rate_items[flag_item_id] = surviving_flags
+
     response: Dict[str, Any] = {
         "task_id": task_uuid,
         "task_type": task["type"],
@@ -3619,6 +3644,7 @@ def task_summary(
         "annotators": annotators,
         "rows": rows,
         "item_comments": item_comments,
+        "cannot_rate_items": cannot_rate_items,
         "pagination": {
             "total": total_items,
             "limit": pagination.limit,

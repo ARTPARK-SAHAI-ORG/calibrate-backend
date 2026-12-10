@@ -15,7 +15,15 @@ from calibrate_agent.chat import agent_reply
 from calibrate_agent.connections import TextAgentConnection
 from fastapi import APIRouter, Depends, HTTPException, Query, Path
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    model_validator,
+)
 
 from db import (
     DEFAULT_EVALUATORS_SEED,
@@ -116,6 +124,7 @@ from routers.annotation_tasks import (
     _shape_eval_job_for_response,
 )
 from annotation_eval_runner import (
+    flagged_item_ids,
     ANNOTATION_EVAL_JOB_TYPE,
     required_evaluator_ids_for_item,
 )
@@ -1063,6 +1072,24 @@ class PublicAnnotationValue(BaseModel):
     comment: Optional[str] = Field(
         None, description="A note on the row, carried by the row-level entry"
     )
+    cannot_rate: Optional[StrictBool] = Field(
+        None,
+        description="`true` when the annotator flags the row as wrong or impossible to rate. Only the row-level entry may carry it",
+        examples=[True],
+    )
+    cannot_rate_reason: Optional[str] = Field(
+        None,
+        description="Why the row was flagged. Required when `cannot_rate` is `true`",
+    )
+
+    @model_validator(mode="after")
+    def _flag_needs_reason(self):
+        reason = (self.cannot_rate_reason or "").strip()
+        if self.cannot_rate and not reason:
+            raise ValueError("cannot_rate_reason is required when cannot_rate is true")
+        if self.cannot_rate_reason is not None and not self.cannot_rate:
+            raise ValueError("cannot_rate_reason is only allowed when cannot_rate is true")
+        return self
 
 
 class PublicAnnotationEntry(BaseModel):
@@ -1131,6 +1158,17 @@ def upsert_public_annotations(
             detail=f"Evaluator(s) not linked to this task: {invalid}",
         )
 
+    if any(
+        entry.evaluator_id is not None
+        and entry.value is not None
+        and entry.value.cannot_rate is not None
+        for entry in payload.annotations
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="cannot_rate belongs on the row-level entry, not on an evaluator",
+        )
+
     saved_uuids: List[str] = []
     for entry in payload.annotations:
         annotation_uuid = upsert_annotation(
@@ -1172,9 +1210,11 @@ def upsert_public_annotations(
         for a in job_annotations
         if a.get("evaluator_id") is not None
     }
+    flagged_items = flagged_item_ids(job_annotations)
     expected_pairs = {
         (it["uuid"], ev_id)
         for it in job_items
+        if it["uuid"] not in flagged_items
         for ev_id in required_evaluator_ids_for_item(it, required_evaluators)
     }
     items_touched = {a["item_id"] for a in job_annotations}

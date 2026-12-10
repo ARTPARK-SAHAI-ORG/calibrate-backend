@@ -131,6 +131,18 @@ def required_evaluator_ids_for_item(
     }
 
 
+def flagged_item_ids(annotations: List[Dict[str, Any]]) -> Set[str]:
+    """Items whose row-level entry says the annotator flagged them as wrong or
+    impossible to rate. Such an item needs no evaluator answers to be finished."""
+    return {
+        a["item_id"]
+        for a in annotations
+        if a.get("evaluator_id") is None
+        and isinstance(a.get("value"), dict)
+        and a["value"].get("cannot_rate") is True
+    }
+
+
 logger = logging.getLogger(__name__)
 
 
