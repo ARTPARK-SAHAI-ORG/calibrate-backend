@@ -5104,3 +5104,52 @@ def test_trace_ids_refused_for_speech_tasks(client):
     res = _add_traces(client, h, task_uuid, [trace["uuid"]])
     assert res.status_code == 400
     assert res.json()["detail"] == "Traces can only be added to llm and llm-general tasks"
+
+
+def test_bulk_delete_annotation_tasks(client):
+    from db import get_db_connection
+
+    h = _signup(client)["headers"]
+    other = _signup(client)["headers"]
+    ev = _llm_evaluator(client, h)
+
+    def make_task(headers, evaluator):
+        task_uuid = client.post(
+            "/annotation-tasks",
+            json={"name": f"t-{uuid.uuid4().hex[:6]}", "type": "llm", "evaluator_ids": [evaluator["uuid"]]},
+            headers=headers,
+        ).json()["uuid"]
+        client.post(
+            f"/annotation-tasks/{task_uuid}/items",
+            json={"items": [{"payload": llm_item_payload("i1")}]},
+            headers=headers,
+        )
+        return task_uuid
+
+    a, b = make_task(h, ev), make_task(h, ev)
+    kept = make_task(h, ev)
+    foreign = make_task(other, _llm_evaluator(client, other))
+
+    res = client.post(
+        "/annotation-tasks/bulk-delete",
+        json={"task_uuids": [a, b, foreign, NONEXISTENT_UUID]},
+        headers=h,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json() == {"deleted_count": 2}
+
+    listed = {t["uuid"] for t in client.get("/annotation-tasks", headers=h).json()["items"]}
+    assert a not in listed and b not in listed and kept in listed
+    assert foreign in {
+        t["uuid"] for t in client.get("/annotation-tasks", headers=other).json()["items"]
+    }
+    with get_db_connection() as conn:
+        live_items = conn.execute(
+            "SELECT task_id FROM annotation_items WHERE task_id IN (?, ?, ?) AND deleted_at IS NULL",
+            (a, b, kept),
+        ).fetchall()
+    assert [row["task_id"] for row in live_items] == [kept]
+
+    again = client.post("/annotation-tasks/bulk-delete", json={"task_uuids": [a]}, headers=h)
+    assert again.json() == {"deleted_count": 0}
+    assert client.post("/annotation-tasks/bulk-delete", json={"task_uuids": []}, headers=h).status_code == 422

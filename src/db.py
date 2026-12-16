@@ -9316,7 +9316,7 @@ def update_annotation_task(
         return cursor.rowcount > 0
 
 
-def delete_annotation_task(task_uuid: str) -> bool:
+def _soft_delete_annotation_task(cursor, task_uuid: str) -> bool:
     """Soft-delete an annotation task and cascade to its child rows that
     carry a `deleted_at` column: items, evaluator links, jobs, evaluator
     runs (via the items in this task), and the generic annotation-eval job
@@ -9329,49 +9329,64 @@ def delete_annotation_task(task_uuid: str) -> bool:
     `annotation_job_evaluators` have no `deleted_at` at all and rely on the
     same parent-job filter.
     """
+    cursor.execute(
+        "UPDATE annotation_tasks SET deleted_at = CURRENT_TIMESTAMP "
+        "WHERE uuid = ? AND deleted_at IS NULL",
+        (task_uuid,),
+    )
+    if cursor.rowcount == 0:
+        return False
+    for table in ("annotation_items", "annotation_task_evaluators", "annotation_jobs"):
+        cursor.execute(
+            f"UPDATE {table} SET deleted_at = CURRENT_TIMESTAMP "
+            "WHERE task_id = ? AND deleted_at IS NULL",
+            (task_uuid,),
+        )
+    cursor.execute(
+        """
+        UPDATE evaluator_runs SET deleted_at = CURRENT_TIMESTAMP
+         WHERE deleted_at IS NULL
+           AND item_id IN (SELECT uuid FROM annotation_items WHERE task_id = ?)
+        """,
+        (task_uuid,),
+    )
+    cursor.execute(
+        """
+        UPDATE jobs SET deleted_at = CURRENT_TIMESTAMP
+         WHERE deleted_at IS NULL
+           AND type = 'annotation-eval'
+           AND json_extract(details, '$.task_id') = ?
+        """,
+        (task_uuid,),
+    )
+    return True
+
+
+def delete_annotation_task(task_uuid: str) -> bool:
+    with get_db_connection() as conn:
+        deleted = _soft_delete_annotation_task(conn.cursor(), task_uuid)
+        conn.commit()
+        return deleted
+
+
+def bulk_delete_annotation_tasks(task_uuids: List[str], org_uuid: str) -> int:
+    """Soft-delete the tasks in `task_uuids` that belong to `org_uuid`, with the
+    same cascade as `delete_annotation_task`, in one transaction. IDs that are
+    unknown, already deleted or in another workspace are skipped."""
+    if not task_uuids:
+        return 0
     with get_db_connection() as conn:
         cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in task_uuids)
         cursor.execute(
-            "UPDATE annotation_tasks SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE uuid = ? AND deleted_at IS NULL",
-            (task_uuid,),
+            f"SELECT uuid FROM annotation_tasks WHERE uuid IN ({placeholders}) "
+            "AND org_uuid = ? AND deleted_at IS NULL",
+            (*task_uuids, org_uuid),
         )
-        if cursor.rowcount == 0:
-            return False
-        cursor.execute(
-            "UPDATE annotation_items SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            "UPDATE annotation_task_evaluators SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            "UPDATE annotation_jobs SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            """
-            UPDATE evaluator_runs SET deleted_at = CURRENT_TIMESTAMP
-             WHERE deleted_at IS NULL
-               AND item_id IN (SELECT uuid FROM annotation_items WHERE task_id = ?)
-            """,
-            (task_uuid,),
-        )
-        cursor.execute(
-            """
-            UPDATE jobs SET deleted_at = CURRENT_TIMESTAMP
-             WHERE deleted_at IS NULL
-               AND type = 'annotation-eval'
-               AND json_extract(details, '$.task_id') = ?
-            """,
-            (task_uuid,),
-        )
+        owned = [row["uuid"] for row in cursor.fetchall()]
+        deleted = sum(_soft_delete_annotation_task(cursor, uuid) for uuid in owned)
         conn.commit()
-        return True
+        return deleted
 
 
 # ============ Annotation Task Evaluators ============
@@ -9794,6 +9809,23 @@ def delete_annotator(annotator_uuid: str) -> bool:
         )
         conn.commit()
         return cursor.rowcount > 0
+
+
+def bulk_delete_annotators(annotator_uuids: List[str], org_uuid: str) -> int:
+    """Soft-delete the annotators in `annotator_uuids` that belong to `org_uuid`.
+    IDs that are unknown, already deleted or in another workspace are skipped."""
+    if not annotator_uuids:
+        return 0
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in annotator_uuids)
+        cursor.execute(
+            f"UPDATE annotators SET deleted_at = CURRENT_TIMESTAMP "
+            f"WHERE uuid IN ({placeholders}) AND org_uuid = ? AND deleted_at IS NULL",
+            (*annotator_uuids, org_uuid),
+        )
+        conn.commit()
+        return cursor.rowcount
 
 
 # ============ Annotation Items ============

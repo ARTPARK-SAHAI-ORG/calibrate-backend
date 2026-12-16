@@ -8,6 +8,7 @@ from db import (
     get_all_annotators,
     update_annotator,
     delete_annotator,
+    bulk_delete_annotators,
     ensure_name_unique,
     get_jobs_for_annotator_detailed,
     get_job_counts_for_org_annotators,
@@ -217,3 +218,27 @@ def delete_annotator_endpoint(
     if not deleted:
         raise HTTPException(status_code=404, detail="Annotator not found")
     return {"message": "Annotator deleted successfully"}
+
+
+class BulkAnnotatorDelete(BaseModel):
+    annotator_uuids: List[str] = Field(
+        min_length=1,
+        description="IDs of the annotators to delete",
+        examples=[[_EXAMPLE_ID]],
+    )
+
+
+class BulkAnnotatorDeleteResponse(BaseModel):
+    deleted_count: int = Field(
+        description="Number deleted, excluding IDs not found in your workspace"
+    )
+
+
+@router.post("/bulk-delete", response_model=BulkAnnotatorDeleteResponse, summary="Bulk delete annotators")
+def bulk_delete_annotators_endpoint(
+    payload: BulkAnnotatorDelete, ctx: OrgContext = Depends(get_current_org)
+):
+    """Soft-delete several annotators, keeping the jobs and labels they already gave"""
+    return BulkAnnotatorDeleteResponse(
+        deleted_count=bulk_delete_annotators(payload.annotator_uuids, ctx.org_uuid)
+    )

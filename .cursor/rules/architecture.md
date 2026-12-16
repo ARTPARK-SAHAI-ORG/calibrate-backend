@@ -287,8 +287,8 @@ The JWT token contains the user's UUID and is validated on every protected endpo
 - `/datasets` - Dataset CRUD, item management (add/update/delete items), `eval_count` per dataset (number of linked STT/TTS eval jobs via `json_extract` on jobs `details`)
 - `/users` - **Removed.** There is no users router; user identity comes from the JWT (`get_current_user_id` / `OrgContext`). `db.get_user` / `db.get_all_users` remain as internal DB helpers.
 - `/user-limits` - Per-user limits CRUD + `/me/max-rows-per-eval` query endpoint. Mutating endpoints (`POST`, `PUT`, `DELETE`) require superadmin (`require_superadmin` dependency composes `get_current_user_id` for token validation, then checks JWT email against `SUPERADMIN_EMAIL` env var); read endpoints (`GET`) require only standard JWT auth
-- `/annotators` - Annotator CRUD (human labelers; unique active name per user)
-- `/annotation-tasks` - Annotation task CRUD, items, evaluator links, jobs, public labelling tokens, evaluator-run jobs (`annotation_eval_runner.py`). Evaluator link order on a task follows **`get_evaluators_for_annotation_task()`** (see **Annotation task evaluator ordering** under Database Schema).
+- `/annotators` - Annotator CRUD (human labelers; unique active name per user). `POST /annotators/bulk-delete` `{annotator_uuids}` soft-deletes several at once, JWT only; IDs outside the workspace are skipped and the answer is `{deleted_count}`. Like the single delete, it leaves the annotators' jobs and labels in place.
+- `/annotation-tasks` - Annotation task CRUD, items, evaluator links, jobs, public labelling tokens, evaluator-run jobs (`annotation_eval_runner.py`). Evaluator link order on a task follows **`get_evaluators_for_annotation_task()`** (see **Annotation task evaluator ordering** under Database Schema). `POST /annotation-tasks/bulk-delete` `{task_uuids}` soft-deletes several tasks with the same cascade as the single delete (`_soft_delete_annotation_task`), in one transaction, JWT only; IDs outside the workspace are skipped and the answer is `{deleted_count}`.
 - `/annotation-agreement` - Agreement metrics for a task (human–human and human–evaluator)
 
 #### Traces

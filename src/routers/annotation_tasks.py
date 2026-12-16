@@ -17,6 +17,7 @@ from db import (
     get_all_annotation_tasks,
     update_annotation_task,
     delete_annotation_task,
+    bulk_delete_annotation_tasks,
     add_evaluator_to_annotation_task,
     remove_evaluator_from_annotation_task,
     reorder_evaluators_for_annotation_task,
@@ -819,6 +820,30 @@ def delete_annotation_task_endpoint(
     if not deleted:
         raise HTTPException(status_code=404, detail="Annotation task not found")
     return {"message": "Annotation task deleted successfully"}
+
+
+class BulkAnnotationTaskDelete(BaseModel):
+    task_uuids: List[str] = Field(
+        min_length=1,
+        description="IDs of the annotation tasks to delete",
+        examples=[[_EXAMPLE_ID]],
+    )
+
+
+class BulkAnnotationTaskDeleteResponse(BaseModel):
+    deleted_count: int = Field(
+        description="Number deleted, excluding IDs not found in your workspace"
+    )
+
+
+@router.post("/bulk-delete", response_model=BulkAnnotationTaskDeleteResponse, summary="Bulk delete annotation tasks")
+def bulk_delete_annotation_tasks_endpoint(
+    payload: BulkAnnotationTaskDelete, ctx: OrgContext = Depends(get_current_org)
+):
+    """Soft-delete several annotation tasks with their items, jobs and evaluator runs"""
+    return BulkAnnotationTaskDeleteResponse(
+        deleted_count=bulk_delete_annotation_tasks(payload.task_uuids, ctx.org_uuid)
+    )
 
 
 # ============ Evaluator linking ============
