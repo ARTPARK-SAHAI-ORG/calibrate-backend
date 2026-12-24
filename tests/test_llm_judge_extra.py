@@ -46,6 +46,18 @@ def test_format_scale_rubric_empty_and_full():
     assert _format_scale_rubric({"scale": [{"value": 1, "name": "A"}]}) == ""
 
 
+def test_format_scale_rubric_ignores_the_order_people_see():
+    def rubric(*values):
+        return _format_scale_rubric(
+            {"scale": [{"value": v, "description": f"d{v}"} for v in values]}
+        )
+
+    assert rubric(3, 1, 2) == rubric(1, 2, 3)
+    assert rubric(1, 2, 3).index("d1") < rubric(1, 2, 3).index("d3")
+    assert rubric(False, True) == rubric(True, False)
+    assert rubric(True, False).index("dTrue") < rubric(True, False).index("dFalse")
+
+
 def test_scale_bounds():
     assert _scale_bounds(None) == (None, None)
     assert _scale_bounds({}) == (None, None)

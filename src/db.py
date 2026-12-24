@@ -6691,6 +6691,19 @@ def soft_delete_evaluator_version(evaluator_uuid: str, version_uuid: str) -> str
         return "deleted"
 
 
+def update_evaluator_version_output_config(
+    version_uuid: str, output_config: Dict[str, Any]
+) -> None:
+    """Rewrite a version's rubric in place. Versions are otherwise immutable:
+    only call this with a change to how the rows are shown (order, color)."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE evaluator_versions SET output_config = ? WHERE uuid = ?",
+            (json.dumps(output_config), version_uuid),
+        )
+        conn.commit()
+
+
 def set_evaluator_live_version(evaluator_uuid: str, version_uuid: str) -> bool:
     """Mark a specific version as the live version for an evaluator."""
     with get_db_connection() as conn:
