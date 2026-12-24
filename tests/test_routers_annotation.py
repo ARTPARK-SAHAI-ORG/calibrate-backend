@@ -5110,3 +5110,69 @@ def test_trace_ids_refused_for_speech_tasks(client):
     res = _add_traces(client, h, task_uuid, [trace["uuid"]])
     assert res.status_code == 400
     assert res.json()["detail"] == "Traces can only be added to llm and llm-general tasks"
+
+
+def test_new_jobs_start_with_the_workspace_defaults(client):
+    """A job uses the workspace's defaults for whatever it was not given, both
+    when it is assigned and when an upload of existing labels creates it."""
+    auth = _signup(client)
+    h = auth["headers"]
+    ev = _llm_evaluator(client, h)
+    task_uuid = _llm_task(client, h, ev)
+    annotator = client.post("/annotators", json={"name": "Meera"}, headers=h).json()
+    item_ids = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("d1")}]},
+        headers=h,
+    ).json()["item_ids"]
+    org_uuid = next(
+        o["uuid"]
+        for o in client.get("/organizations", headers=h).json()
+        if o["is_personal"]
+    )
+    defaults = {
+        "comments_enabled": False,
+        "show_rating_scores": False,
+        "reasoning_mode": "required",
+    }
+    saved = client.patch(
+        f"/organizations/{org_uuid}",
+        json={"settings": {"labelling_jobs": defaults}},
+        headers=h,
+    )
+    assert saved.status_code == 200, saved.text
+
+    def settings_of(token):
+        job = client.get(f"/public/annotation-jobs/{token}").json()["job"]
+        return {key: job[key] for key in defaults}
+
+    def assign(**given):
+        created = client.post(
+            f"/annotation-tasks/{task_uuid}/jobs",
+            json={"annotator_ids": [annotator["uuid"]], "item_ids": item_ids, **given},
+            headers=h,
+        )
+        assert created.status_code == 200, created.text
+        return settings_of(created.json()["jobs"][0]["public_token"])
+
+    assert assign() == defaults
+    assert assign(comments_enabled=True) == {**defaults, "comments_enabled": True}
+
+    value = True if ev["output_type"] == "binary" else 1
+    job_uuid = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={
+            "annotator_id": annotator["uuid"],
+            "items": [
+                {
+                    "payload": llm_item_payload("d2"),
+                    "annotations": {ev["uuid"]: {"value": value}},
+                }
+            ],
+        },
+        headers=h,
+    ).json()["annotation_job_id"]
+    token = client.get(
+        f"/annotation-tasks/{task_uuid}/jobs/{job_uuid}", headers=h
+    ).json()["public_token"]
+    assert settings_of(token) == defaults

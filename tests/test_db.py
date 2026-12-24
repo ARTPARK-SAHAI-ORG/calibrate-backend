@@ -3494,6 +3494,11 @@ def test_writing_one_setting_leaves_the_others_alone(user):
         "model_benchmarking": {"run_models_in_parallel": True, "second_key": "kept"},
         "second_section": {"a_key": "kept"},
         "talk_to_agent": {"default_messages_per_day": 200},
+        "labelling_jobs": {
+            "comments_enabled": True,
+            "show_rating_scores": True,
+            "reasoning_mode": "optional",
+        },
     }
 
 
