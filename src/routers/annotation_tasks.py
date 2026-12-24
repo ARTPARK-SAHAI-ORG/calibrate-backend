@@ -1069,7 +1069,7 @@ class AnnotationItemPayload(BaseModel):
     )
     annotations: Optional[Dict[str, Any]] = Field(
         None,
-        description="Human annotations to seed, keyed by evaluator ID. Each evaluator ID must be linked to the task. Put the judgement in `value`, a bool for binary or a number for rating, with optional `reasoning`. Requires `annotator_id`",
+        description="Human annotations to seed, keyed by evaluator ID. Each evaluator ID must be linked to the task. Put the judgement in `value`, a bool for binary or one of the scale's numbers for rating, with optional `reasoning`. Requires `annotator_id`",
         examples=[{_EXAMPLE_ID: {"value": True, "reasoning": "meets the bar"}}],
     )
     evaluator_results: Optional[Dict[str, Any]] = Field(
@@ -1667,6 +1667,17 @@ def bulk_create_items(
             # 404 (not 403) — avoid leaking existence
             raise HTTPException(status_code=404, detail="Annotator not found")
         linked_evaluator_ids = {e["uuid"] for e in task_evaluators}
+        # The labelling form draws a button only for the scores on a rating's
+        # live scale, so any other stored score would look unanswered.
+        rating_options = {
+            e["uuid"]: sorted(
+                point["value"]
+                for point in (e["output_config"] or {}).get("scale") or []
+                if isinstance(point.get("value"), (int, float))
+            )
+            for e in _enrich_evaluators_with_live_version(task_evaluators)
+            if e.get("output_type") == "rating"
+        }
         for idx, it in enumerate(items_with_annotations):
             if not isinstance(it.annotations, dict):
                 raise HTTPException(
@@ -1714,6 +1725,16 @@ def bulk_create_items(
                             f"bool in `value`, rating uses a number. (The keys `pass`, "
                             f"`score`, `rating`, `label`, `binary` will round-trip on "
                             f"reads but won't count toward agreement aggregates.)"
+                        ),
+                    )
+                options = rating_options.get(ev_id)
+                value = raw["value"]
+                if options and (isinstance(value, bool) or value not in options):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"items[{idx}].annotations[{ev_id!r}].value {value!r} is not an "
+                            f"option of this evaluator. Use one of {options}"
                         ),
                     )
 
