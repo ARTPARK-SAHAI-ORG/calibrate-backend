@@ -560,3 +560,74 @@ def test_tool_call_default_fork_is_protected(client):
         == 200
     )
     assert client.delete(f"/evaluators/{other['uuid']}", headers=h).status_code == 200
+
+
+def _set_display(client, headers, ev_uuid, version_uuid, scale):
+    return client.put(
+        f"/evaluators/{ev_uuid}/versions/{version_uuid}/scale-display",
+        json={"scale": scale},
+        headers=headers,
+    )
+
+
+def test_scale_display_changes_order_and_colors_on_the_same_version(client):
+    headers = _signup(client)
+    _, ev_uuid, version_uuid = _create_rating_evaluator(client, headers)
+
+    resp = _set_display(
+        client, headers, ev_uuid, version_uuid, [{"value": 2, "color": "blue"}, {"value": 1}]
+    )
+    assert resp.status_code == 200, resp.text
+
+    versions = client.get(f"/evaluators/{ev_uuid}/versions", headers=headers).json()
+    assert [v["uuid"] for v in versions] == [version_uuid]
+    assert versions[0]["output_config"]["scale"] == [
+        {"value": 2, "name": "Good", "description": None, "color": "blue"},
+        {"value": 1, "name": "Bad", "description": None, "color": None},
+    ]
+
+    # Leaving the color out goes back to the default.
+    resp = _set_display(client, headers, ev_uuid, version_uuid, [{"value": 2}, {"value": 1}])
+    assert [r["color"] for r in resp.json()["output_config"]["scale"]] == [None, None]
+
+
+def test_scale_display_needs_every_row_exactly_once(client):
+    headers = _signup(client)
+    _, ev_uuid, version_uuid = _create_rating_evaluator(client, headers)
+    for values in ([], [1], [1, 1], [1, 2, 3]):
+        resp = _set_display(
+            client, headers, ev_uuid, version_uuid, [{"value": v} for v in values]
+        )
+        assert resp.status_code == 400, values
+
+
+def test_scale_display_on_a_binary_version_without_labels(client):
+    headers = _signup(client)
+    created = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "version": {"judge_model": "openai/gpt-4", "system_prompt": "Judge"},
+        },
+        headers=headers,
+    ).json()
+    resp = _set_display(
+        client,
+        headers,
+        created["uuid"],
+        created["version_uuid"],
+        [{"value": False, "color": "grey"}, {"value": True}],
+    )
+    assert resp.status_code == 200, resp.text
+    assert [(r["value"], r["name"], r["color"]) for r in resp.json()["output_config"]["scale"]] == [
+        (False, "Wrong", "grey"),
+        (True, "Correct", None),
+    ]
+
+
+def test_scale_display_unknown_version_and_other_workspace(client):
+    headers = _signup(client)
+    _, ev_uuid, version_uuid = _create_rating_evaluator(client, headers)
+    rows = [{"value": 1}, {"value": 2}]
+    assert _set_display(client, headers, ev_uuid, str(uuid.uuid4()), rows).status_code == 404
+    assert _set_display(client, _signup(client), ev_uuid, version_uuid, rows).status_code == 403

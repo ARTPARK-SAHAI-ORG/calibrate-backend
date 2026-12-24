@@ -32,8 +32,19 @@ def render_template(template: str, variables: Dict[str, Any]) -> str:
     return _VARIABLE_PATTERN.sub(_sub, template)
 
 
+def _rubric_order(entry: Dict[str, Any]) -> float:
+    value = entry.get("value")
+    if isinstance(value, bool):
+        return 0 if value else 1
+    return value if isinstance(value, (int, float)) else 0
+
+
 def _format_scale_rubric(output_config: Optional[Dict[str, Any]]) -> str:
-    """If any scale entry has a `description`, return a multi-line rubric block the judge
+    """Rows always go true then false, or lowest number first, never in the stored
+    order: people can reorder the options they see, and that must not
+    change the judge's prompt.
+
+    If any scale entry has a `description`, return a multi-line rubric block the judge
     can read to understand what each value means. Empty string when no descriptions present.
 
     Format:
@@ -46,7 +57,7 @@ def _format_scale_rubric(output_config: Optional[Dict[str, Any]]) -> str:
     if not isinstance(scale, list):
         return ""
     lines = []
-    for entry in scale:
+    for entry in sorted(scale, key=_rubric_order):
         desc = entry.get("description")
         if not desc:
             continue
