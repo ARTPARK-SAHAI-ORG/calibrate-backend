@@ -1005,6 +1005,7 @@ def init_db():
                 public_token TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
                 comments_enabled INTEGER NOT NULL DEFAULT 1,
+                show_rating_scores INTEGER NOT NULL DEFAULT 1,
                 reasoning_mode TEXT NOT NULL DEFAULT 'optional',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP,
@@ -1428,6 +1429,7 @@ def init_db():
         # move the form under an annotator who is mid-way through it.
         for _job_form_setting in (
             "comments_enabled INTEGER NOT NULL DEFAULT 1",
+            "show_rating_scores INTEGER NOT NULL DEFAULT 1",
             "reasoning_mode TEXT NOT NULL DEFAULT 'optional'",
         ):
             try:
@@ -9986,6 +9988,7 @@ def create_annotation_job(
     status: str = "pending",
     evaluator_ids: Optional[List[str]] = None,
     comments_enabled: bool = True,
+    show_rating_scores: bool = True,
     reasoning_mode: str = "optional",
     evaluator_reasoning_modes: Optional[Dict[str, str]] = None,
 ) -> str:
@@ -10004,8 +10007,8 @@ def create_annotation_job(
     id in `evaluator_ids` that isn't a live link on the task is silently
     dropped (callers validate up front for a clean error).
 
-    `comments_enabled` and `reasoning_mode` are the labelling form's own
-    settings and are likewise frozen per job. `evaluator_reasoning_modes` maps
+    `comments_enabled`, `show_rating_scores` and `reasoning_mode` are the
+    labelling form's own settings and are likewise frozen per job. `evaluator_reasoning_modes` maps
     an evaluator id to its own reasoning mode; an evaluator left out stores NULL
     and uses `reasoning_mode`."""
     if not item_uuids:
@@ -10040,9 +10043,9 @@ def create_annotation_job(
             """
             INSERT INTO annotation_jobs (
                 uuid, task_id, annotator_id, public_token, status,
-                comments_enabled, reasoning_mode
+                comments_enabled, show_rating_scores, reasoning_mode
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_uuid,
@@ -10051,6 +10054,7 @@ def create_annotation_job(
                 public_token,
                 status,
                 int(comments_enabled),
+                int(show_rating_scores),
                 reasoning_mode,
             ),
         )

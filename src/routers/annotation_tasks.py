@@ -2106,6 +2106,10 @@ class CreateJobsRequest(BaseModel):
         True,
         description="When `true`, the labelling form lets the annotator leave a comment on each item",
     )
+    show_rating_scores: bool = Field(
+        True,
+        description="When `true`, the labelling form shows the score beside the name of each option on rating evaluators. `false` shows the name only",
+    )
     reasoning_mode: ReasoningMode = Field(
         "optional",
         description="How the labelling form treats the reasoning box on each judgement. `optional` shows it, `required` shows it and asks the annotator to fill it in, `hidden` leaves it out",
@@ -2281,6 +2285,7 @@ def create_jobs(
             public_token=public_token,
             evaluator_ids=evaluator_ids,
             comments_enabled=payload.comments_enabled,
+            show_rating_scores=payload.show_rating_scores,
             reasoning_mode=payload.reasoning_mode,
             evaluator_reasoning_modes=payload.evaluator_reasoning_modes,
         )
