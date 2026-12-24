@@ -43,6 +43,15 @@ def _signup(client):
     }
 
 
+def _binary_llm_ev(client, h):
+    evaluators = client.get("/evaluators", headers=h).json()["items"]
+    return next(
+        e
+        for e in evaluators
+        if e.get("evaluator_type") == "llm" and e["output_type"] == "binary"
+    )
+
+
 def _llm_evaluator(client, h):
     evaluators = client.get("/evaluators", headers=h).json()["items"]
     return next(e for e in evaluators if e.get("evaluator_type") == "llm")
@@ -3836,7 +3845,7 @@ def test_initial_annotations_complete_mixed_rows(client):
     tool-call row only the tool-call evaluator, the normal row only the LLM one."""
     auth = _signup(client)
     h = auth["headers"]
-    llm_ev = _llm_evaluator(client, h)
+    llm_ev = _binary_llm_ev(client, h)
     task_uuid = _llm_task(client, h, llm_ev)
     annotator = client.post(
         "/annotators", json={"name": f"a-{uuid.uuid4().hex[:6]}"}, headers=h
@@ -3875,7 +3884,7 @@ def test_initial_annotations_complete_mixed_rows(client):
 def test_initial_annotations_incomplete_without_tool_call_answer(client):
     auth = _signup(client)
     h = auth["headers"]
-    llm_ev = _llm_evaluator(client, h)
+    llm_ev = _binary_llm_ev(client, h)
     task_uuid = _llm_task(client, h, llm_ev)
     annotator = client.post(
         "/annotators", json={"name": f"a-{uuid.uuid4().hex[:6]}"}, headers=h
