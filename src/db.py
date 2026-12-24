@@ -4365,9 +4365,19 @@ DEFAULT_MAX_CHAT_REPLIES_PER_DAY = env_int("DEFAULT_MAX_CHAT_REPLIES_PER_DAY", 2
 # The settings section for talking to an agent, on a workspace and on an agent's config.
 TALK_TO_AGENT_KEY = "talk_to_agent"
 
+# The settings section holding what new labelling jobs start with.
+LABELLING_JOBS_KEY = "labelling_jobs"
+
 ORG_SETTINGS_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "model_benchmarking": {"run_models_in_parallel": True},
     TALK_TO_AGENT_KEY: {"default_messages_per_day": DEFAULT_MAX_CHAT_REPLIES_PER_DAY},
+    # What a labelling job uses for each of these it was not given. The keys are
+    # `create_annotation_job` arguments, so a section can be passed straight in.
+    LABELLING_JOBS_KEY: {
+        "comments_enabled": True,
+        "show_rating_scores": True,
+        "reasoning_mode": "optional",
+    },
 }
 
 

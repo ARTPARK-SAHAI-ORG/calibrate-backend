@@ -11,6 +11,8 @@ import secrets
 logger = logging.getLogger(__name__)
 
 from db import (
+    LABELLING_JOBS_KEY,
+    get_organization,
     create_annotation_task,
     ensure_name_unique,
     get_annotation_task,
@@ -80,6 +82,7 @@ from annotation_eval_runner import (
 )
 from annotation_metrics import KappaFields
 from utils import (
+    ReasoningMode,
     utc_now,
     evaluators_fitting_row,
     is_tool_call_evaluator,
@@ -100,7 +103,13 @@ from utils import (
 AnnotationEvalStatus = Literal["queued", "in_progress", "completed", "failed"]
 
 _EXAMPLE_ID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-ReasoningMode = Literal["optional", "required", "hidden"]
+
+
+def _labelling_job_defaults(org_uuid: str) -> Dict[str, Any]:
+    """What this workspace's new labelling jobs use for each setting not given,
+    as `create_annotation_job` arguments."""
+    return dict(get_organization(org_uuid)["settings"][LABELLING_JOBS_KEY])
+
 
 # Task type gloss, shared by the create and response models so both render identically.
 _TASK_TYPE_DESCRIPTION = (
@@ -1754,6 +1763,7 @@ def bulk_create_items(
             item_uuids=all_item_uuids,
             public_token=public_token,
             status="pending",
+            **_labelling_job_defaults(ctx.org_uuid),
         )
         # Re-validate every requested evaluator_id against the job's own
         # snapshot, not the pre-creation linked set. Concurrent
@@ -2102,17 +2112,17 @@ class CreateJobsRequest(BaseModel):
         description="Subset of the task's linked evaluators to show in these jobs. Must be a subset of the current links, an empty list gives a 400. Applies to every annotator's job. Omit (`None`) to snapshot every linked evaluator",
         examples=[[_EXAMPLE_ID]],
     )
-    comments_enabled: bool = Field(
-        True,
-        description="When `true`, the labelling form lets the annotator leave a comment on each item",
+    comments_enabled: Optional[bool] = Field(
+        None,
+        description="When `true`, the labelling form lets the annotator leave a comment on each item. Omit to use the workspace's default",
     )
-    show_rating_scores: bool = Field(
-        True,
-        description="When `true`, the labelling form shows the score beside the name of each option on rating evaluators. `false` shows the name only",
+    show_rating_scores: Optional[bool] = Field(
+        None,
+        description="When `true`, the labelling form shows the score beside the name of each option on rating evaluators. `false` shows the name only. Omit to use the workspace's default",
     )
-    reasoning_mode: ReasoningMode = Field(
-        "optional",
-        description="How the labelling form treats the reasoning box on each judgement. `optional` shows it, `required` shows it and asks the annotator to fill it in, `hidden` leaves it out",
+    reasoning_mode: Optional[ReasoningMode] = Field(
+        None,
+        description="How the labelling form treats the reasoning box on each judgement. `optional` shows it, `required` shows it and asks the annotator to fill it in, `hidden` leaves it out. Omit to use the workspace's default",
     )
     evaluator_reasoning_modes: Optional[Dict[str, ReasoningMode]] = Field(
         None,
@@ -2275,6 +2285,11 @@ def create_jobs(
             detail=f"item_ids not in this task: {invalid}",
         )
 
+    form_settings = _labelling_job_defaults(ctx.org_uuid)
+    form_settings.update(
+        payload.model_dump(include=set(form_settings), exclude_none=True)
+    )
+
     jobs_created = []
     for annotator_id in payload.annotator_ids:
         public_token = secrets.token_urlsafe(24)
@@ -2284,10 +2299,8 @@ def create_jobs(
             item_uuids=target_ids,
             public_token=public_token,
             evaluator_ids=evaluator_ids,
-            comments_enabled=payload.comments_enabled,
-            show_rating_scores=payload.show_rating_scores,
-            reasoning_mode=payload.reasoning_mode,
             evaluator_reasoning_modes=payload.evaluator_reasoning_modes,
+            **form_settings,
         )
         jobs_created.append(
             {

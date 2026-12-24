@@ -301,6 +301,8 @@ EvalJobType = Literal["stt-eval", "tts-eval", "annotation-eval"]
 # (Literal requires literal members, so the vocabulary is mirrored here).
 AnnotationTaskTypeLiteral = Literal["stt", "llm", "llm-general", "conversation", "tts"]
 MemberRoleLiteral = Literal["owner", "admin"]  # mirrors DB CHECK(role IN ('owner','admin'))
+# How a labelling form treats the reasoning box on a judgement.
+ReasoningMode = Literal["optional", "required", "hidden"]
 EvaluatorUuid = Annotated[str, StringConstraints(min_length=36, max_length=36)]
 NonBlankStr = Annotated[str, StringConstraints(pattern=r"\S")]
 TestUuid = Annotated[str, StringConstraints(min_length=36, max_length=36)]
