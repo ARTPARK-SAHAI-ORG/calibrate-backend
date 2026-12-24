@@ -1013,6 +1013,7 @@ def _build_annotation_job_payload(
             "created_at": job["created_at"],
             "completed_at": job.get("completed_at"),
             "comments_enabled": bool(job.get("comments_enabled", 1)),
+            "show_rating_scores": bool(job.get("show_rating_scores", 1)),
             "reasoning_mode": job_reasoning_mode,
         },
         "annotator": {

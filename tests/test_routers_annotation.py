@@ -1488,14 +1488,12 @@ def test_list_versions_applies_binary_default_output_config(client):
     versions = client.get(f"/evaluators/{ev_uuid}/versions", headers=h).json()
     legacy = next(v for v in versions if v["system_prompt"] == "legacy")
     # output_config is typed as OutputConfig now, so each scale entry carries the
-    # optional description/color keys, and the config its optional
-    # show_option_numbers, as null when unset rather than being omitted.
+    # optional description/color keys (null when unset) rather than being omitted.
     assert legacy["output_config"] == {
         "scale": [
             {"value": True, "name": "Correct", "description": None, "color": None},
             {"value": False, "name": "Wrong", "description": None, "color": None},
-        ],
-        "show_option_numbers": None,
+        ]
     }
 
 
@@ -3328,7 +3326,7 @@ def test_null_value_on_empty_slot_is_a_no_op(client):
 
 
 def test_job_form_settings_round_trip(client):
-    """comments_enabled / reasoning_mode are stored per job and returned on the
+    """The form settings are stored per job and returned on the
     annotator's public labelling payload; defaults apply when omitted."""
     auth = _signup(client)
     h = auth["headers"]
@@ -3368,11 +3366,17 @@ def test_job_form_settings_round_trip(client):
         f"/public/annotation-jobs/{_create({})}"
     ).json()["job"]
     assert default_job["comments_enabled"] is True
+    assert default_job["show_rating_scores"] is True
     assert default_job["reasoning_mode"] == "optional"
 
-    token = _create({"comments_enabled": False, "reasoning_mode": "required"})
+    token = _create({
+            "comments_enabled": False,
+            "show_rating_scores": False,
+            "reasoning_mode": "required",
+        })
     custom_job = client.get(f"/public/annotation-jobs/{token}").json()["job"]
     assert custom_job["comments_enabled"] is False
+    assert custom_job["show_rating_scores"] is False
     assert custom_job["reasoning_mode"] == "required"
 
     # Unknown reasoning_mode is rejected at the schema layer.
