@@ -47,6 +47,7 @@ from db import (
     name_uniqueness_guard,
     create_evaluator_version,
     delete_evaluator,
+    delete_evaluators,
     duplicate_evaluator,
     evaluator_name_exists,
     get_all_evaluators,
@@ -62,6 +63,7 @@ from db import (
 from shared_enums import EvaluatorType
 from utils import (
     DataTypeLiteral,
+    EvaluatorUuid,
     is_tool_call_evaluator,
     NonBlankStr,
     EVALUATOR_TYPE_DESCRIPTION,
@@ -265,6 +267,21 @@ class EvaluatorDuplicateRequest(BaseModel):
         return self
 
 
+class EvaluatorBulkDeleteRequest(BaseModel):
+    evaluator_ids: List[EvaluatorUuid] = Field(
+        description="The evaluators to delete. If any of them cannot be deleted, none are",
+        examples=[["f47ac10b-58cc-4372-a567-0e02b2c3d479"]],
+    )
+
+
+class EvaluatorBulkDeleteResponse(BaseModel):
+    deleted_count: int = Field(description="Number of evaluators deleted")
+    message: str = Field(
+        description="Confirmation that the evaluators were deleted",
+        examples=["Deleted 2 evaluator(s)"],
+    )
+
+
 class EvaluatorVersionResponse(BaseModel):
     uuid: str = Field(
         min_length=36,
@@ -466,6 +483,16 @@ def _visible_or_404(
         raise HTTPException(status_code=404, detail="Evaluator not found")
     if evaluator.get("org_uuid") is not None and evaluator["org_uuid"] != org_uuid:
         raise HTTPException(status_code=404, detail="Evaluator not found")
+    return evaluator
+
+
+def _deletable_or_error(evaluator_uuid: str, org_uuid: str) -> Dict[str, Any]:
+    evaluator = _visible_or_404(get_evaluator(evaluator_uuid), org_uuid)
+    _owner_check(evaluator, org_uuid)
+    if _is_protected(evaluator):
+        raise HTTPException(
+            status_code=403, detail="This evaluator cannot be deleted"
+        )
     return evaluator
 
 
@@ -785,17 +812,36 @@ def delete_evaluator_endpoint(
     ctx: OrgContext = Depends(get_current_org),
 ):
     """Delete an evaluator you created"""
-    existing = _visible_or_404(get_evaluator(evaluator_uuid), ctx.org_uuid)
-    _owner_check(existing, ctx.org_uuid)
-    if _is_protected(existing):
-        raise HTTPException(
-            status_code=403, detail="This evaluator cannot be deleted"
-        )
+    existing = _deletable_or_error(evaluator_uuid, ctx.org_uuid)
     if not delete_evaluator(evaluator_uuid):
         raise HTTPException(status_code=404, detail="Evaluator not found")
     if is_tool_call_evaluator(existing):
         ensure_tool_call_evaluator_on_tasks(ctx.org_uuid)
     return {"message": "Evaluator deleted"}
+
+
+@router.post(
+    "/bulk-delete",
+    response_model=EvaluatorBulkDeleteResponse,
+    summary="Bulk delete evaluators",
+)
+def bulk_delete_evaluators_endpoint(
+    payload: EvaluatorBulkDeleteRequest, ctx: OrgContext = Depends(get_current_org)
+):
+    """Delete several evaluators you created, or none if any cannot be deleted"""
+    if not payload.evaluator_ids:
+        raise HTTPException(status_code=400, detail="evaluator_ids must not be empty")
+    evaluators = [
+        _deletable_or_error(evaluator_uuid, ctx.org_uuid)
+        for evaluator_uuid in dict.fromkeys(payload.evaluator_ids)
+    ]
+    deleted_count = delete_evaluators([e["uuid"] for e in evaluators])
+    if any(is_tool_call_evaluator(e) for e in evaluators):
+        ensure_tool_call_evaluator_on_tasks(ctx.org_uuid)
+    return EvaluatorBulkDeleteResponse(
+        deleted_count=deleted_count,
+        message=f"Deleted {deleted_count} evaluator(s)",
+    )
 
 
 @router.post("/{evaluator_uuid}/duplicate", response_model=EvaluatorCreateResponse, summary="Duplicate evaluator")
