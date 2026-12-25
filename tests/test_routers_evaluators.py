@@ -631,3 +631,78 @@ def test_scale_display_unknown_version_and_other_workspace(client):
     rows = [{"value": 1}, {"value": 2}]
     assert _set_display(client, headers, ev_uuid, str(uuid.uuid4()), rows).status_code == 404
     assert _set_display(client, _signup(client), ev_uuid, version_uuid, rows).status_code == 403
+
+
+def _bulk_delete(client, headers, ids):
+    return client.post(
+        "/evaluators/bulk-delete", json={"evaluator_ids": ids}, headers=headers
+    )
+
+
+def _exists(client, headers, ev_uuid):
+    return client.get(f"/evaluators/{ev_uuid}", headers=headers).status_code == 200
+
+
+def test_bulk_delete_removes_only_the_named_evaluators(client):
+    h = _signup(client)
+    a, b, kept = (_create_rating_evaluator(client, h)[1] for _ in range(3))
+
+    resp = _bulk_delete(client, h, [a, b, a])
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"deleted_count": 2, "message": "Deleted 2 evaluator(s)"}
+    assert [_exists(client, h, e) for e in (a, b, kept)] == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    "blocker,status,detail",
+    [
+        ("protected", 403, "This evaluator cannot be deleted"),
+        ("template", 403, "Default evaluators cannot be modified"),
+        ("other_workspace", 404, "Evaluator not found"),
+        ("unknown", 404, "Evaluator not found"),
+    ],
+)
+def test_bulk_delete_is_all_or_none(client, blocker, status, detail):
+    from db import TOOL_CALL_EVALUATOR_SLUG, get_evaluator_by_slug
+
+    h = _signup(client)
+    mine = _create_rating_evaluator(client, h)[1]
+    if blocker == "protected":
+        items = client.get("/evaluators", headers=h).json()["items"]
+        bad = next(e["uuid"] for e in items if e["is_protected"])
+    elif blocker == "template":
+        bad = get_evaluator_by_slug(TOOL_CALL_EVALUATOR_SLUG)["uuid"]
+    elif blocker == "other_workspace":
+        bad = _create_rating_evaluator(client, _signup(client))[1]
+    else:
+        bad = str(uuid.uuid4())
+
+    resp = _bulk_delete(client, h, [mine, bad])
+    assert resp.status_code == status, resp.text
+    assert resp.json()["detail"] == detail
+    assert _exists(client, h, mine)
+
+
+def test_bulk_delete_rejects_an_empty_list_and_needs_sign_in(client):
+    resp = _bulk_delete(client, _signup(client), [])
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "evaluator_ids must not be empty"
+    assert _bulk_delete(client, {}, [str(uuid.uuid4())]).status_code in (401, 403)
+
+
+def test_bulk_delete_relinks_tasks_only_after_a_tool_call_evaluator(client):
+    h = _signup(client)
+    plain = _create_rating_evaluator(client, h)[1]
+    tool_call = []
+    for _ in range(2):
+        body = _binary_create_body(f"tc-{uuid.uuid4().hex[:6]}")
+        body["evaluator_type"] = "tool-call"
+        created = client.post("/evaluators", json=body, headers=h)
+        assert created.status_code == 200, created.text
+        tool_call.append(created.json()["uuid"])
+
+    with patch("routers.evaluators.ensure_tool_call_evaluator_on_tasks") as relink:
+        assert _bulk_delete(client, h, [plain]).status_code == 200
+        relink.assert_not_called()
+        assert _bulk_delete(client, h, tool_call).status_code == 200
+        relink.assert_called_once()

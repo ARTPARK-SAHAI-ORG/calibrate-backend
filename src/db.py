@@ -6555,22 +6555,28 @@ def update_evaluator(
         return cursor.rowcount > 0
 
 
-def delete_evaluator(evaluator_uuid: str) -> bool:
-    """Soft-delete an evaluator. Only the hidden seed templates (org_uuid IS NULL)
-    are protected; a per-org fork of a default (org_uuid set) is an ordinary
-    deletable row like any custom evaluator."""
+def delete_evaluators(evaluator_uuids: List[str]) -> int:
+    """Soft-delete evaluators in one transaction. Returns the number deleted.
+    Only the hidden seed templates (org_uuid IS NULL) are protected; a per-org
+    fork of a default (org_uuid set) is an ordinary deletable row like any
+    custom evaluator."""
+    placeholders = ",".join("?" for _ in evaluator_uuids)
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             UPDATE evaluators
                SET deleted_at = CURRENT_TIMESTAMP
-             WHERE uuid = ? AND deleted_at IS NULL AND org_uuid IS NOT NULL
+             WHERE uuid IN ({placeholders}) AND deleted_at IS NULL AND org_uuid IS NOT NULL
             """,
-            (evaluator_uuid,),
+            evaluator_uuids,
         )
         conn.commit()
-        return cursor.rowcount > 0
+        return cursor.rowcount
+
+
+def delete_evaluator(evaluator_uuid: str) -> bool:
+    return delete_evaluators([evaluator_uuid]) > 0
 
 
 def create_evaluator_version(
