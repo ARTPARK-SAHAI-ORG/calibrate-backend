@@ -24,7 +24,6 @@ from db import (
     get_job_by_share_token,
     get_agent_test_job_by_share_token,
     get_simulation_job_by_share_token,
-    get_simulation_jobs_for_simulation,
     get_annotation_job_by_token,
     get_annotation_job_by_view_token,
     get_annotation_task,
@@ -440,19 +439,6 @@ def _build_simulation_results_with_presigned_urls(
     return simulation_results
 
 
-def _get_simulation_run_name(job: Dict[str, Any]) -> str:
-    """Return 'Run N' by looking at the job's position among sibling jobs."""
-    simulation_id = job.get("simulation_id")
-    if not simulation_id:
-        return "Run 1"
-    all_jobs = get_simulation_jobs_for_simulation(simulation_id)
-    sorted_jobs = sorted(all_jobs, key=lambda j: j.get("created_at", ""))
-    for idx, j in enumerate(sorted_jobs, start=1):
-        if j["uuid"] == job["uuid"]:
-            return f"Run {idx}"
-    return "Run 1"
-
-
 def _ensure_valid_public_share_token(share_token: str) -> None:
     """Allow metadata reads only for callers that already have a valid public share token.
 
@@ -842,11 +828,9 @@ def get_public_simulation_run(
         job.get("details") or {}, simulation_results
     )
 
-    run_name = _get_simulation_run_name(job)
-
     return PublicSimulationRunResponse(
         task_id=task_id,
-        name=run_name,
+        name=f"Run {job['run_number']}",
         status=status,
         type=job["type"],
         updated_at=job["updated_at"],
