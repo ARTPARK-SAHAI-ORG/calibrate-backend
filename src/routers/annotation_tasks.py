@@ -1,12 +1,16 @@
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Set, Tuple, Union
-from fastapi import APIRouter, HTTPException, Depends, Path, Query
+from fastapi import APIRouter, File, HTTPException, Depends, Path, Query, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing import Literal
 
 import json
 import logging
+import mimetypes
+import os
 import secrets
+import tempfile
+import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +98,14 @@ from utils import (
     InitialTaskStatus,
     can_start_job,
     compute_share_token_toggle,
+    claim_item_files,
+    get_s3_client,
+    get_s3_output_config,
+    item_file_prefix,
     presign_annotation_items_audio,
+    sign_item_files,
+    upload_file_to_s3,
+    why_evaluators_cannot_run,
     try_start_queued_job,
 )
 
@@ -153,7 +164,9 @@ _ITEM_PAYLOAD_FIELDS = (
 _ITEM_PAYLOAD_DESCRIPTION = "The item's payload. " + _ITEM_PAYLOAD_FIELDS
 
 
-def _check_item_payloads(task_type: str, payloads: List[Dict[str, Any]]) -> None:
+def _check_item_payloads(
+    task_type: str, payloads: List[Dict[str, Any]], org_uuid: str
+) -> None:
     required, optional = _ITEM_FIELDS_BY_TASK_TYPE[task_type]
     allowed = required | optional | {"name", "description"}
     missing_on = [p["name"] for p in payloads if not required <= p.keys()]
@@ -169,6 +182,14 @@ def _check_item_payloads(task_type: str, payloads: List[Dict[str, Any]]) -> None
             status_code=400,
             detail=f"{task_type} items do not take {_field_list(extra_keys)}. Found on: {', '.join(extra_on)}",
         )
+    for p in payloads:
+        try:
+            claim_item_files(p, org_uuid)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"`{e}` is not a file uploaded to this workspace. Found on: {p['name']}",
+            )
 
 
 # Representative payloads, one per task type, surfaced as request examples in the docs.
@@ -1011,14 +1032,39 @@ def _require_text_with_versions(content: Optional[str], versions: Optional[Dict[
         raise ValueError("`versions` needs text in `content` beside it")
 
 
+class ItemFile(BaseModel):
+    """An image, video or voice note shown inside a message"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["image", "video", "audio"] = Field(description="Kind of file")
+    path: str = Field(description="Where the file is stored, as returned when it was uploaded")
+    url: Optional[str] = Field(
+        None,
+        description="Temporary address to open the file at. Set on every read and ignored when sent",
+    )
+
+
+_FILE_DESCRIPTION = (
+    "File shown to annotators inside this message. For a voice note, put its transcript in `content`. "
+    "Evaluators cannot run on an item with an image, a video, or a voice note without a transcript"
+)
+
+
 class ChatTurn(TraceTurn):
     """One message in a conversation, in OpenAI chat format"""
 
     label: Optional[str] = Field(None, description=_LABEL_DESCRIPTION)
     versions: Optional[Dict[str, str]] = Field(None, description=_VERSIONS_DESCRIPTION)
+    file: Optional[ItemFile] = Field(None, description=_FILE_DESCRIPTION)
 
     @model_validator(mode="after")
     def _versions_need_text(self):
+        # Screens show a file on these messages only, and none with no `content`.
+        if self.file:
+            if self.role not in ("user", "assistant") or (self.model_extra or {}).get("tool_calls"):
+                raise ValueError("`file` goes on a `user` or `assistant` message without `tool_calls`")
+            self.content = self.content or ""
         _require_text_with_versions(self.content, self.versions)
         return self
 
@@ -1031,6 +1077,7 @@ class TurnText(BaseModel):
     content: str = Field(description="The text the LLM judge reads and annotators see by default")
     label: Optional[str] = Field(None, description=_LABEL_DESCRIPTION)
     versions: Optional[Dict[str, str]] = Field(None, description=_VERSIONS_DESCRIPTION)
+    file: Optional[ItemFile] = Field(None, description=_FILE_DESCRIPTION)
 
     @model_validator(mode="after")
     def _versions_need_text(self):
@@ -1142,6 +1189,66 @@ class BulkItemsRequest(BaseModel):
         return self
 
 
+# The types browsers draw or play. SVG is left out because it can hold a script.
+_FILE_EXTENSIONS = {
+    "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+    "video": {".mp4", ".webm", ".mov"},
+    "audio": {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".weba"},
+}
+# Python does not know these on every system, and a file stored with no type
+# is downloaded by the browser instead of shown.
+for _ext, _mime in (
+    (".webp", "image/webp"),
+    (".m4a", "audio/mp4"),
+    (".ogg", "audio/ogg"),
+    (".oga", "audio/ogg"),
+    (".opus", "audio/ogg"),
+    (".weba", "audio/webm"),
+):
+    mimetypes.add_type(_mime, _ext)
+MAX_ITEM_FILE_BYTES = 25 * 1024 * 1024
+
+
+@router.post(
+    "/{task_uuid}/files",
+    response_model=ItemFile,
+    response_model_exclude_none=True,
+    status_code=201,
+    summary="Upload item file",
+)
+def upload_item_file(
+    task_uuid: str = Path(
+        description="Annotation task to act on",
+        examples=[_EXAMPLE_ID],
+    ),
+    file: UploadFile = File(
+        description="Image (JPG, PNG, WebP, GIF), video (MP4, WebM, MOV) or voice note (MP3, M4A, AAC, WAV, OGG, OPUS), at most 25 MB. The file name must end in its type, such as `rash.jpg`"
+    ),
+    ctx: OrgContext = Depends(get_org_jwt_or_api_key),
+):
+    """Upload an image, video or voice note to show inside a message of an item"""
+    _ensure_owned_task(task_uuid, ctx.org_uuid)
+    extension = os.path.splitext(file.filename or "")[1].lower()
+    kind = next((k for k, exts in _FILE_EXTENSIONS.items() if extension in exts), None)
+    if not kind:
+        allowed = ", ".join(sorted(e for exts in _FILE_EXTENSIONS.values() for e in exts))
+        raise HTTPException(
+            status_code=400, detail=f"The file name must end in one of: {allowed}"
+        )
+    data = file.file.read(MAX_ITEM_FILE_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="The file is empty")
+    if len(data) > MAX_ITEM_FILE_BYTES:
+        raise HTTPException(status_code=413, detail="The file must be at most 25 MB")
+
+    path = f"{item_file_prefix(ctx.org_uuid)}{uuid.uuid4()}{extension}"
+    with tempfile.NamedTemporaryFile(suffix=extension) as temp:
+        temp.write(data)
+        temp.flush()
+        upload_file_to_s3(get_s3_client(), temp.name, get_s3_output_config(), path)
+    return ItemFile(type=kind, path=path)
+
+
 @router.get("/{task_uuid}/items", summary="List task items")
 def list_task_items(
     task_uuid: str = Path(
@@ -1152,7 +1259,7 @@ def list_task_items(
 ):
     """List non-deleted items in a task, each flagged as a tool-call row or not"""
     _ensure_owned_task(task_uuid, ctx.org_uuid)
-    return get_annotation_items_for_task(task_uuid)
+    return sign_item_files(get_annotation_items_for_task(task_uuid))
 
 
 class AnnotatedItemsCheckRequest(BaseModel):
@@ -1529,8 +1636,11 @@ def _items_from_traces(
         if (not tool_only and not (response or "").strip(" \t\n\r")) or (general and not t["input"].strip()):
             skipped.append(t["uuid"])
             continue
+        # A trace turn stores any extra key, so its `file` is not one of ours.
         given = t["input"] if general else [
-            turn for turn in t["input"] if turn.get("role") != "system"
+            {k: v for k, v in turn.items() if k != "file"}
+            for turn in t["input"]
+            if turn.get("role") != "system"
         ]
         given_key, reply_key = ("input", "output") if general else ("chat_history", "agent_response")
         if tool_only:
@@ -1606,7 +1716,7 @@ def bulk_create_items(
 
     payloads = [it.payload.model_dump(exclude_none=True) for it in payload.items]
     metadatas = [it.model_dump()["metadata"] for it in payload.items]
-    _check_item_payloads(task["type"], payloads)
+    _check_item_payloads(task["type"], payloads, ctx.org_uuid)
     names_in_batch = [p["name"] for p in payloads]
     if len(names_in_batch) != len(set(names_in_batch)):
         seen: set = set()
@@ -1956,7 +2066,7 @@ def bulk_update_items(
         raise HTTPException(status_code=400, detail="updates must be non-empty")
 
     payloads = [u.payload.model_dump(exclude_none=True) for u in payload.updates]
-    _check_item_payloads(task["type"], payloads)
+    _check_item_payloads(task["type"], payloads, ctx.org_uuid)
     incoming_names = [(u.uuid, p["name"]) for u, p in zip(payload.updates, payloads)]
     names_in_batch = [n for _, n in incoming_names]
     if len(names_in_batch) != len(set(names_in_batch)):
@@ -2110,7 +2220,7 @@ def get_item(
     item = get_annotation_item(item_uuid)
     if not item or item.get("task_id") != task_uuid:
         raise HTTPException(status_code=404, detail="Item not found")
-    return item
+    return sign_item_files([item])[0]
 
 
 @router.get("/{task_uuid}/items/{item_uuid}/annotations", summary="List item annotations")
@@ -2380,7 +2490,7 @@ def get_annotation_job_endpoint(
     job = get_annotation_job(job_uuid)
     if not job or job.get("task_id") != task_uuid:
         raise HTTPException(status_code=404, detail="Job not found")
-    job["items"] = get_job_items(job_uuid)
+    job["items"] = sign_item_files(get_job_items(job_uuid))
     return job
 
 
@@ -2644,7 +2754,11 @@ def start_evaluator_run(
 
     # Validate item payload shape early so we 400 instead of failing async.
     try:
-        build_dataset_for_task_type(task["type"], items, resolved)
+        build_dataset_for_task_type(
+            task["type"],
+            [it for it in items if not why_evaluators_cannot_run(it)],
+            resolved,
+        )
     except DatasetBuildError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -3470,10 +3584,11 @@ def task_summary(
             continue
         if v_id:
             versions_by_evaluator.setdefault(ev_id, set()).add(v_id)
-        # Only count runs that actually produced a label. Failed runs leave
-        # `value` NULL and would otherwise inflate the count beyond what an
-        # annotator/FE would think of as a "label".
-        if r_item_id in scoped_item_ids and r.get("value") is not None:
+        # Only count runs that actually produced a label. Failed runs and
+        # items the evaluator could not run on have no answer and would
+        # otherwise inflate the count beyond what an annotator/FE would think
+        # of as a "label".
+        if r_item_id in scoped_item_ids and _extract_answer(r.get("value")) is not None:
             run_count_by_evaluator[ev_id] = (
                 run_count_by_evaluator.get(ev_id, 0) + 1
             )
