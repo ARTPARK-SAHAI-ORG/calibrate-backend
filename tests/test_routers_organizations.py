@@ -133,6 +133,11 @@ def test_a_new_workspace_reads_every_setting_at_its_default(client):
     defaults = {
         "model_benchmarking": {"run_models_in_parallel": True},
         "talk_to_agent": {"default_messages_per_day": 200},
+        "labelling_jobs": {
+            "comments_enabled": True,
+            "show_rating_scores": True,
+            "reasoning_mode": "optional",
+        },
     }
     assert org["settings"] == defaults
 
@@ -153,6 +158,11 @@ def test_the_chat_limit_setting_saves_without_touching_the_other_one(client):
     assert resp.json()["settings"] == {
         "model_benchmarking": {"run_models_in_parallel": True},
         "talk_to_agent": {"default_messages_per_day": 40},
+        "labelling_jobs": {
+            "comments_enabled": True,
+            "show_rating_scores": True,
+            "reasoning_mode": "optional",
+        },
     }
     for bad in (0, None, "x"):
         refused = client.patch(
@@ -163,6 +173,29 @@ def test_the_chat_limit_setting_saves_without_touching_the_other_one(client):
         url, json={"settings": {"talk_to_agent": {"messages_per_day": 3}}}, headers=h
     )
     assert unknown.status_code == 422
+
+
+def test_the_labelling_defaults_save_one_at_a_time(client):
+    h = _signup(client)["headers"]
+    org = client.post("/organizations", json={"name": "Labels"}, headers=h).json()
+    url = f"/organizations/{org['uuid']}"
+
+    def save(section):
+        return client.patch(url, json={"settings": {"labelling_jobs": section}}, headers=h)
+
+    assert save({"comments_enabled": False}).status_code == 200
+    saved = save({"reasoning_mode": "hidden"})
+    assert saved.json()["settings"]["labelling_jobs"] == {
+        "comments_enabled": False,
+        "show_rating_scores": True,
+        "reasoning_mode": "hidden",
+    }
+    for bad in (
+        {"comments_enabled": None},
+        {"reasoning_mode": "sometimes"},
+        {"comments": False},
+    ):
+        assert save(bad).status_code == 422, bad
 
 
 def test_the_chat_limit_default_cannot_pass_the_workspace_maximum(client, monkeypatch):

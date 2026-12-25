@@ -537,6 +537,12 @@ def init_db():
             )
         """
         )
+        try:
+            cursor.execute(
+                "ALTER TABLE agent_evaluators ADD COLUMN trace_variables TEXT DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
 
         cursor.execute(
             """
@@ -999,6 +1005,7 @@ def init_db():
                 public_token TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
                 comments_enabled INTEGER NOT NULL DEFAULT 1,
+                show_rating_scores INTEGER NOT NULL DEFAULT 1,
                 reasoning_mode TEXT NOT NULL DEFAULT 'optional',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP,
@@ -1422,6 +1429,7 @@ def init_db():
         # move the form under an annotator who is mid-way through it.
         for _job_form_setting in (
             "comments_enabled INTEGER NOT NULL DEFAULT 1",
+            "show_rating_scores INTEGER NOT NULL DEFAULT 1",
             "reasoning_mode TEXT NOT NULL DEFAULT 'optional'",
         ):
             try:
@@ -1807,6 +1815,24 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS ix_trace_eval_org_status "
             "ON trace_eval_runs (org_uuid, status)"
         )
+        try:
+            cursor.execute(
+                "ALTER TABLE trace_eval_runs ADD COLUMN missing_values TEXT DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
+        try:
+            cursor.execute(
+                "ALTER TABLE trace_eval_runs ADD COLUMN unconfigured_evaluators TEXT DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
+        try:
+            cursor.execute(
+                "ALTER TABLE trace_eval_runs ADD COLUMN only_evaluators TEXT DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
 
         # One score per (run, evaluator). Keyed on the run so a same-version
         # rescore never overwrites earlier history.
@@ -1831,6 +1857,15 @@ def init_db():
             )
             """
         )
+        # JSON {variable: value} the evaluator was judged on, NULL when it
+        # declares none. Kept on the score so a later mapping change does not
+        # rewrite what an old score was given.
+        try:
+            cursor.execute(
+                "ALTER TABLE trace_eval_scores ADD COLUMN variable_values TEXT DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
         conn.commit()
 
         # ============ org_limits (renamed from user_limits) ============
@@ -4330,9 +4365,19 @@ DEFAULT_MAX_CHAT_REPLIES_PER_DAY = env_int("DEFAULT_MAX_CHAT_REPLIES_PER_DAY", 2
 # The settings section for talking to an agent, on a workspace and on an agent's config.
 TALK_TO_AGENT_KEY = "talk_to_agent"
 
+# The settings section holding what new labelling jobs start with.
+LABELLING_JOBS_KEY = "labelling_jobs"
+
 ORG_SETTINGS_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "model_benchmarking": {"run_models_in_parallel": True},
     TALK_TO_AGENT_KEY: {"default_messages_per_day": DEFAULT_MAX_CHAT_REPLIES_PER_DAY},
+    # What a labelling job uses for each of these it was not given. The keys are
+    # `create_annotation_job` arguments, so a section can be passed straight in.
+    LABELLING_JOBS_KEY: {
+        "comments_enabled": True,
+        "show_rating_scores": True,
+        "reasoning_mode": "optional",
+    },
 }
 
 
@@ -5367,10 +5412,11 @@ def get_tools_for_agent(agent_id: str) -> List[Dict[str, Any]]:
 
 def _restore_agent_evaluator_link(cursor: sqlite3.Cursor, link_id: int) -> None:
     """Un-soft-delete an `agent_evaluators` row, refreshing `created_at` so the
-    re-link sorts as recently-added rather than inheriting its first-add time.
+    re-link sorts as recently-added rather than inheriting its first-add time,
+    and clearing `trace_variables` so a re-added evaluator starts unconfigured.
     Caller commits."""
     cursor.execute(
-        "UPDATE agent_evaluators SET deleted_at = NULL, "
+        "UPDATE agent_evaluators SET deleted_at = NULL, trace_variables = NULL, "
         "created_at = CURRENT_TIMESTAMP WHERE id = ?",
         (link_id,),
     )
@@ -5484,14 +5530,31 @@ def get_evaluators_for_agent(agent_id: str) -> List[Dict[str, Any]]:
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT e.* FROM evaluators e
+            SELECT e.*, ae.trace_variables FROM evaluators e
             INNER JOIN agent_evaluators ae ON e.uuid = ae.evaluator_id
             WHERE ae.agent_id = ? AND ae.deleted_at IS NULL AND e.deleted_at IS NULL
             ORDER BY ae.created_at DESC, ae.id DESC
             """,
             (agent_id,),
         )
-        return [_parse_evaluator_row(row) for row in cursor.fetchall()]
+        evaluators = [_parse_evaluator_row(row) for row in cursor.fetchall()]
+    for evaluator in evaluators:
+        evaluator["trace_variables"] = json.loads(evaluator["trace_variables"] or "{}")
+    return evaluators
+
+
+def set_agent_evaluator_trace_variables(
+    agent_id: str, evaluator_id: str, trace_variables: Dict[str, str]
+) -> None:
+    """Replace the live link's variable-to-trace-field map. No-op when there is no live link."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE agent_evaluators SET trace_variables = ? "
+            "WHERE agent_id = ? AND evaluator_id = ? AND deleted_at IS NULL",
+            (json.dumps(trace_variables), agent_id, evaluator_id),
+        )
+        conn.commit()
 
 
 def resolve_live_evaluators(
@@ -6650,6 +6713,19 @@ def soft_delete_evaluator_version(evaluator_uuid: str, version_uuid: str) -> str
         conn.commit()
         logger.info(f"Soft-deleted evaluator version {version_uuid} of {evaluator_uuid}")
         return "deleted"
+
+
+def update_evaluator_version_output_config(
+    version_uuid: str, output_config: Dict[str, Any]
+) -> None:
+    """Rewrite a version's rubric in place. Versions are otherwise immutable:
+    only call this with a change to how the rows are shown (order, color)."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE evaluator_versions SET output_config = ? WHERE uuid = ?",
+            (json.dumps(output_config), version_uuid),
+        )
+        conn.commit()
 
 
 def set_evaluator_live_version(evaluator_uuid: str, version_uuid: str) -> bool:
@@ -9289,7 +9365,7 @@ def update_annotation_task(
         return cursor.rowcount > 0
 
 
-def delete_annotation_task(task_uuid: str) -> bool:
+def _soft_delete_annotation_task(cursor, task_uuid: str) -> bool:
     """Soft-delete an annotation task and cascade to its child rows that
     carry a `deleted_at` column: items, evaluator links, jobs, evaluator
     runs (via the items in this task), and the generic annotation-eval job
@@ -9302,49 +9378,64 @@ def delete_annotation_task(task_uuid: str) -> bool:
     `annotation_job_evaluators` have no `deleted_at` at all and rely on the
     same parent-job filter.
     """
+    cursor.execute(
+        "UPDATE annotation_tasks SET deleted_at = CURRENT_TIMESTAMP "
+        "WHERE uuid = ? AND deleted_at IS NULL",
+        (task_uuid,),
+    )
+    if cursor.rowcount == 0:
+        return False
+    for table in ("annotation_items", "annotation_task_evaluators", "annotation_jobs"):
+        cursor.execute(
+            f"UPDATE {table} SET deleted_at = CURRENT_TIMESTAMP "
+            "WHERE task_id = ? AND deleted_at IS NULL",
+            (task_uuid,),
+        )
+    cursor.execute(
+        """
+        UPDATE evaluator_runs SET deleted_at = CURRENT_TIMESTAMP
+         WHERE deleted_at IS NULL
+           AND item_id IN (SELECT uuid FROM annotation_items WHERE task_id = ?)
+        """,
+        (task_uuid,),
+    )
+    cursor.execute(
+        """
+        UPDATE jobs SET deleted_at = CURRENT_TIMESTAMP
+         WHERE deleted_at IS NULL
+           AND type = 'annotation-eval'
+           AND json_extract(details, '$.task_id') = ?
+        """,
+        (task_uuid,),
+    )
+    return True
+
+
+def delete_annotation_task(task_uuid: str) -> bool:
+    with get_db_connection() as conn:
+        deleted = _soft_delete_annotation_task(conn.cursor(), task_uuid)
+        conn.commit()
+        return deleted
+
+
+def bulk_delete_annotation_tasks(task_uuids: List[str], org_uuid: str) -> int:
+    """Soft-delete the tasks in `task_uuids` that belong to `org_uuid`, with the
+    same cascade as `delete_annotation_task`, in one transaction. IDs that are
+    unknown, already deleted or in another workspace are skipped."""
+    if not task_uuids:
+        return 0
     with get_db_connection() as conn:
         cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in task_uuids)
         cursor.execute(
-            "UPDATE annotation_tasks SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE uuid = ? AND deleted_at IS NULL",
-            (task_uuid,),
+            f"SELECT uuid FROM annotation_tasks WHERE uuid IN ({placeholders}) "
+            "AND org_uuid = ? AND deleted_at IS NULL",
+            (*task_uuids, org_uuid),
         )
-        if cursor.rowcount == 0:
-            return False
-        cursor.execute(
-            "UPDATE annotation_items SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            "UPDATE annotation_task_evaluators SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            "UPDATE annotation_jobs SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            """
-            UPDATE evaluator_runs SET deleted_at = CURRENT_TIMESTAMP
-             WHERE deleted_at IS NULL
-               AND item_id IN (SELECT uuid FROM annotation_items WHERE task_id = ?)
-            """,
-            (task_uuid,),
-        )
-        cursor.execute(
-            """
-            UPDATE jobs SET deleted_at = CURRENT_TIMESTAMP
-             WHERE deleted_at IS NULL
-               AND type = 'annotation-eval'
-               AND json_extract(details, '$.task_id') = ?
-            """,
-            (task_uuid,),
-        )
+        owned = [row["uuid"] for row in cursor.fetchall()]
+        deleted = sum(_soft_delete_annotation_task(cursor, uuid) for uuid in owned)
         conn.commit()
-        return True
+        return deleted
 
 
 # ============ Annotation Task Evaluators ============
@@ -9769,6 +9860,23 @@ def delete_annotator(annotator_uuid: str) -> bool:
         return cursor.rowcount > 0
 
 
+def bulk_delete_annotators(annotator_uuids: List[str], org_uuid: str) -> int:
+    """Soft-delete the annotators in `annotator_uuids` that belong to `org_uuid`.
+    IDs that are unknown, already deleted or in another workspace are skipped."""
+    if not annotator_uuids:
+        return 0
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in annotator_uuids)
+        cursor.execute(
+            f"UPDATE annotators SET deleted_at = CURRENT_TIMESTAMP "
+            f"WHERE uuid IN ({placeholders}) AND org_uuid = ? AND deleted_at IS NULL",
+            (*annotator_uuids, org_uuid),
+        )
+        conn.commit()
+        return cursor.rowcount
+
+
 # ============ Annotation Items ============
 
 
@@ -9959,6 +10067,7 @@ def create_annotation_job(
     status: str = "pending",
     evaluator_ids: Optional[List[str]] = None,
     comments_enabled: bool = True,
+    show_rating_scores: bool = True,
     reasoning_mode: str = "optional",
     evaluator_reasoning_modes: Optional[Dict[str, str]] = None,
 ) -> str:
@@ -9977,8 +10086,8 @@ def create_annotation_job(
     id in `evaluator_ids` that isn't a live link on the task is silently
     dropped (callers validate up front for a clean error).
 
-    `comments_enabled` and `reasoning_mode` are the labelling form's own
-    settings and are likewise frozen per job. `evaluator_reasoning_modes` maps
+    `comments_enabled`, `show_rating_scores` and `reasoning_mode` are the
+    labelling form's own settings and are likewise frozen per job. `evaluator_reasoning_modes` maps
     an evaluator id to its own reasoning mode; an evaluator left out stores NULL
     and uses `reasoning_mode`."""
     if not item_uuids:
@@ -10013,9 +10122,9 @@ def create_annotation_job(
             """
             INSERT INTO annotation_jobs (
                 uuid, task_id, annotator_id, public_token, status,
-                comments_enabled, reasoning_mode
+                comments_enabled, show_rating_scores, reasoning_mode
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_uuid,
@@ -10024,6 +10133,7 @@ def create_annotation_job(
                 public_token,
                 status,
                 int(comments_enabled),
+                int(show_rating_scores),
                 reasoning_mode,
             ),
         )
@@ -11383,14 +11493,15 @@ def _insert_trace_eval_run(
     now: str,
     available_at: Optional[str] = None,
     completed_at: Optional[str] = None,
+    only_evaluators: Optional[List[str]] = None,
 ) -> str:
     """Insert one trace_eval_runs row and return its uuid. Caller owns the transaction."""
     run_uuid = str(uuid.uuid4())
     cur.execute(
         "INSERT INTO trace_eval_runs "
         "(uuid, trace_uuid, org_uuid, agent_id, status, "
-        "error, available_at, created_at, updated_at, completed_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "error, available_at, created_at, updated_at, completed_at, only_evaluators) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             run_uuid,
             trace_uuid,
@@ -11402,6 +11513,7 @@ def _insert_trace_eval_run(
             now,
             now,
             completed_at,
+            json.dumps(only_evaluators) if only_evaluators is not None else None,
         ),
     )
     return run_uuid
@@ -11629,30 +11741,49 @@ def create_trace_rescore_run(
     trace_uuid: str,
     agent_id: str,
     max_scored_traces: Optional[int],
+    only_evaluators: Optional[List[str]] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Queue one more scoring run for a stored trace, claimable at once.
 
-    Only a trace whose latest run was skipped or failed qualifies, so a scored
-    trace is never counted against the limit twice. Returns `(run_uuid, None)`,
-    or `(None, reason)` with nothing written: `open_run` when the latest run is
-    pending or processing, `not_retryable` when it completed (or there is
-    none), `over_limit` when the workspace holds `max_scored_traces` (None: no
-    limit).
+    With `only_evaluators`, a trace whose latest run completed is scored again
+    by those evaluators alone, on a copy of that run's scores. A skipped or
+    failed one is scored again by every evaluator as usual.
+
+    A trace whose latest run was skipped or failed is scored again by every
+    evaluator. One whose latest run completed is scored again only by the
+    evaluators that run recorded as unconfigured and that can now score it:
+    the new run scores only those (`only_evaluators`) and starts with a copy
+    of the completed run's scores, so its results are the old ones plus the
+    new. Returns `(run_uuid, None)`, or `(None, reason)` with nothing written:
+    `open_run` when the latest run is pending or processing, `not_retryable`
+    when there is no run, or the latest completed with nothing newly
+    eligible, `over_limit` when the workspace holds `max_scored_traces` (None:
+    no limit).
     """
     now = trace_scoring.utc_now()
     with get_db_connection() as conn:
         cur = conn.cursor()
         cur.execute("BEGIN IMMEDIATE")
         latest = cur.execute(
-            "SELECT status FROM trace_eval_runs WHERE trace_uuid = ? "
-            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT uuid, status, unconfigured_evaluators FROM trace_eval_runs "
+            "WHERE trace_uuid = ? ORDER BY created_at DESC, id DESC LIMIT 1",
             (trace_uuid,),
         ).fetchone()
         status = latest["status"] if latest else None
         if status in ("pending", "processing"):
             conn.rollback()
             return None, "open_run"
-        if status not in ("skipped", "failed"):
+        only: Optional[List[str]] = None
+        if only_evaluators and status == "completed":
+            only = only_evaluators
+        elif status == "completed":
+            only = _newly_eligible_evaluators(
+                agent_id, json.loads(latest["unconfigured_evaluators"] or "[]")
+            )
+            if not only:
+                conn.rollback()
+                return None, "not_retryable"
+        elif status not in ("skipped", "failed"):
             conn.rollback()
             return None, "not_retryable"
         if _at_scored_trace_limit(cur, org_uuid, max_scored_traces):
@@ -11666,13 +11797,58 @@ def create_trace_rescore_run(
             status=trace_scoring.TraceEvalRunStatus.PENDING,
             error=None,
             now=now,
+            only_evaluators=only,
         )
+        if only:
+            cur.execute(
+                "INSERT INTO trace_eval_scores (run_uuid, evaluator_uuid, "
+                "evaluator_version_id, value, output_type, reasoning, completed_at, "
+                "variable_values) "
+                "SELECT ?, evaluator_uuid, evaluator_version_id, value, output_type, "
+                "reasoning, completed_at, variable_values FROM trace_eval_scores "
+                "WHERE run_uuid = ?",
+                (run_uuid, latest["uuid"]),
+            )
         conn.commit()
 
     import trace_scoring_nudge
 
     trace_scoring_nudge.set()
     return run_uuid, None
+
+
+def _newly_eligible_evaluators(agent_id: str, recorded: List[str]) -> List[str]:
+    """The recorded unconfigured evaluators that can now score this agent's traces."""
+    if not recorded:
+        return []
+    agent = get_agent(agent_id)
+    if agent is None:
+        return []
+    eligible = {
+        item.evaluator_uuid
+        for item in trace_scoring.resolve_trace_scoring(
+            agent.get("interaction_type"), resolve_live_evaluators(agent_id)
+        ).eligible
+    }
+    return [ev for ev in recorded if ev in eligible]
+
+
+def get_previous_run_gaps(
+    run_uuid: str,
+) -> Tuple[List[str], List[Dict[str, str]]]:
+    """What the run before this one on the same trace recorded as unconfigured,
+    and as missing a value."""
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT prev.unconfigured_evaluators, prev.missing_values "
+            "FROM trace_eval_runs cur "
+            "JOIN trace_eval_runs prev ON prev.trace_uuid = cur.trace_uuid "
+            "AND prev.id < cur.id WHERE cur.uuid = ? ORDER BY prev.id DESC LIMIT 1",
+            (run_uuid,),
+        ).fetchone()
+    if not row:
+        return [], []
+    return json.loads(row[0] or "[]"), json.loads(row[1] or "[]")
 
 
 def list_traces(
@@ -11996,6 +12172,9 @@ def _hydrate_trace_score_row(row: sqlite3.Row) -> Dict[str, Any]:
         "value": row["value"],
         "reasoning": row["reasoning"],
         "evaluator_version_id": row["evaluator_version_id"],
+        "variable_values": (
+            json.loads(row["variable_values"]) if row["variable_values"] else None
+        ),
         "passed": trace_scoring.trace_evaluator_passed(
             output_type, row["value"], scale_max
         ),
@@ -12027,6 +12206,7 @@ _TRACE_SCORE_SELECT_SQL = """
     ts.output_type AS output_type,
     ts.reasoning AS reasoning,
     ts.evaluator_version_id AS evaluator_version_id,
+    ts.variable_values AS variable_values,
     e.name AS evaluator_name,
     e.evaluator_type AS evaluator_type,
     ev.output_config AS output_config
@@ -12145,22 +12325,62 @@ def get_latest_trace_run_summaries(
     return grouped
 
 
+def set_trace_eval_run_missing_values(
+    run_uuid: str,
+    entries: List[Dict[str, str]],
+    unconfigured: List[str],
+    *,
+    attempts: Optional[int],
+) -> None:
+    """Replace what the run records as missing and as unconfigured, unless the
+    run has moved on."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET missing_values = ?, unconfigured_evaluators = ? "
+            "WHERE uuid = ? AND status = 'processing' AND attempts = ?",
+            (json.dumps(entries), json.dumps(unconfigured), run_uuid, attempts),
+        )
+        conn.commit()
+
+
 def list_trace_scoring_runs(org_uuid: str, trace_uuid: str) -> List[Dict[str, Any]]:
     """Every run for a trace, newest first, each with hydrated per-evaluator results."""
     sql = f"""
         WITH runs AS (
             SELECT uuid, trace_uuid, org_uuid, agent_id, status, error,
-                   created_at, completed_at, id
+                   created_at, completed_at, id, missing_values, unconfigured_evaluators,
+                   only_evaluators
             FROM trace_eval_runs
             WHERE org_uuid = ? AND trace_uuid = ?
         )
-        SELECT {_TRACE_SCORE_SELECT_SQL}
+        SELECT {_TRACE_SCORE_SELECT_SQL}, runs.missing_values AS missing_values,
+               runs.unconfigured_evaluators AS unconfigured_evaluators,
+               runs.only_evaluators AS only_evaluators
         FROM runs
         {_TRACE_SCORE_JOIN_SQL}
         ORDER BY runs.created_at DESC, runs.id DESC, ts.evaluator_uuid
     """
     with get_db_connection() as conn:
         rows = conn.execute(sql, (org_uuid, trace_uuid)).fetchall()
+        stored: Dict[str, List[Dict[str, Any]]] = {}
+        unconfigured: Dict[str, List[str]] = {}
+        newly_scored: Dict[str, List[str]] = {}
+        for row in rows:
+            if row["run_uuid"] not in stored:
+                stored[row["run_uuid"]] = json.loads(row["missing_values"] or "[]")
+                unconfigured[row["run_uuid"]] = json.loads(
+                    row["unconfigured_evaluators"] or "[]"
+                )
+                newly_scored[row["run_uuid"]] = json.loads(row["only_evaluators"] or "[]")
+    evaluator_uuids = (
+        {entry["evaluator_uuid"] for entries in stored.values() for entry in entries}
+        | {ev for evs in unconfigured.values() for ev in evs}
+        | {ev for evs in newly_scored.values() for ev in evs}
+    )
+    names = {
+        uuid: ev["name"]
+        for uuid, ev in get_evaluators_by_uuids(list(evaluator_uuids), include_deleted=True).items()
+    }
 
     runs: List[Dict[str, Any]] = []
     index: Dict[str, Dict[str, Any]] = {}
@@ -12174,6 +12394,21 @@ def list_trace_scoring_runs(org_uuid: str, trace_uuid: str) -> List[Dict[str, An
                 "completed_at": row["completed_at"],
                 "error": row["error"],
                 "results": [],
+                "missing_values": [
+                    {**entry, "name": names[entry["evaluator_uuid"]]}
+                    for entry in stored[run_uuid]
+                    if entry["evaluator_uuid"] in names
+                ],
+                "unconfigured_evaluators": [
+                    {"evaluator_uuid": ev, "name": names[ev]}
+                    for ev in unconfigured[run_uuid]
+                    if ev in names
+                ],
+                "newly_scored_evaluators": [
+                    {"evaluator_uuid": ev, "name": names[ev]}
+                    for ev in newly_scored[run_uuid]
+                    if ev in names
+                ],
             }
             index[run_uuid] = run
             runs.append(run)
@@ -12300,10 +12535,12 @@ def claim_trace_eval_runs(
                SET status = 'processing',
                    available_at = ?,
                    attempts = attempts + 1,
+                   missing_values = NULL,
+                   unconfigured_evaluators = NULL,
                    updated_at = ?
              WHERE id IN (SELECT id FROM batch)
             RETURNING uuid, trace_uuid, org_uuid, agent_id, attempts,
-                      status, available_at
+                      status, available_at, only_evaluators
             """,
             (
                 now,
@@ -12336,14 +12573,15 @@ def _upsert_trace_eval_scores(
             """
             INSERT INTO trace_eval_scores
                 (run_uuid, evaluator_uuid, evaluator_version_id,
-                 value, output_type, reasoning, completed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                 value, output_type, reasoning, completed_at, variable_values)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (run_uuid, evaluator_uuid) DO UPDATE SET
                 evaluator_version_id = excluded.evaluator_version_id,
                 value = excluded.value,
                 output_type = excluded.output_type,
                 reasoning = excluded.reasoning,
-                completed_at = excluded.completed_at
+                completed_at = excluded.completed_at,
+                variable_values = excluded.variable_values
             """,
             (
                 run_uuid,
@@ -12353,6 +12591,9 @@ def _upsert_trace_eval_scores(
                 score["output_type"],
                 score.get("reasoning"),
                 now,
+                json.dumps(score["variable_values"])
+                if score.get("variable_values")
+                else None,
             ),
         )
 
@@ -12634,9 +12875,10 @@ def trim_pending_trace_runs_over_cap(org_uuid: str, cap: int) -> int:
         cur.execute(
             "UPDATE trace_eval_runs SET status = 'skipped', error = 'over_limit', "
             "updated_at = ?, completed_at = ? "
-            "WHERE uuid IN (SELECT uuid FROM trace_eval_runs "
-            "WHERE org_uuid = ? AND status = 'pending' "
-            "ORDER BY created_at ASC, id ASC LIMIT -1 OFFSET ?)",
+            "WHERE uuid IN (SELECT r.uuid FROM trace_eval_runs r "
+            "JOIN traces t ON t.uuid = r.trace_uuid AND t.deleted_at IS NULL "
+            "WHERE r.org_uuid = ? AND r.status = 'pending' "
+            "ORDER BY r.created_at ASC, r.id ASC LIMIT -1 OFFSET ?)",
             (now, now, org_uuid, max(0, cap - used)),
         )
         skipped = cur.rowcount

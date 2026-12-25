@@ -54,7 +54,11 @@ from db import (
 from provider_keys import provider_env
 from provider_status import PROVIDER_ENV_VARS
 from routers.agents import _sanitize_headers
-from routers.traces import TraceFeedbackResponse, TraceFeedbackUpdate
+from routers.traces import (
+    TraceFeedbackResponse,
+    TraceFeedbackUpdate,
+    rescore_for_new_feedback_comment,
+)
 from auth_utils import get_optional_user_id
 from routers.org_limits import daily_message_limit, effective_limits, record_limit_hit
 from shared_enums import DEFAULT_AGENT_INTERACTION_TYPE, EvaluatorType
@@ -67,6 +71,7 @@ from utils import (
     env_int,
     public_url_error,
     with_calibrate_eval_header,
+    agent_system_prompt,
     TaskStatus,
     AnnotationStatus,
     SimulationRunType,
@@ -1008,6 +1013,7 @@ def _build_annotation_job_payload(
             "created_at": job["created_at"],
             "completed_at": job.get("completed_at"),
             "comments_enabled": bool(job.get("comments_enabled", 1)),
+            "show_rating_scores": bool(job.get("show_rating_scores", 1)),
             "reasoning_mode": job_reasoning_mode,
         },
         "annotator": {
@@ -1353,7 +1359,7 @@ def _prepare_chat_reply(
         if org_env is not None and not api_key:
             raise _chat_error(503, "agent_unavailable")
         chat["llm"] = {
-            "system_prompt": config.get("system_prompt", ""),
+            "system_prompt": agent_system_prompt(config),
             "tools": build_tool_configs(get_tools_for_agent(agent["uuid"])),
             "model": llm.get("model", default_agent_llm_model()),
             "provider": provider,
@@ -1367,6 +1373,14 @@ class PublicAgentChatResponse(BaseModel):
     agent_name: str = Field(description="Name of the agent you can chat with")
     interaction_type: Literal["conversation", "general"] = Field(
         description="`conversation` for an agent that talks back and forth, `general` for one that answers each message on its own"
+    )
+    agent_id: Optional[str] = Field(
+        None,
+        description="ID of the agent. Only filled in when you are signed in as a member of the agent's workspace",
+    )
+    org_uuid: Optional[str] = Field(
+        None,
+        description="ID of the agent's workspace. Only filled in when you are signed in as a member of that workspace",
     )
 
 
@@ -1411,9 +1425,12 @@ def get_public_agent_chat(
 ):
     """Get the agent a chat link lets you talk to"""
     agent = _chat_link_agent(token, user_id)
+    is_member = bool(user_id and get_member_role(agent["org_uuid"], user_id))
     return PublicAgentChatResponse(
         agent_name=agent["name"],
         interaction_type=agent.get("interaction_type") or DEFAULT_AGENT_INTERACTION_TYPE,
+        agent_id=agent["uuid"] if is_member else None,
+        org_uuid=agent["org_uuid"] if is_member else None,
     )
 
 
@@ -1502,4 +1519,5 @@ def set_public_agent_chat_feedback(
         or not set_trace_feedback(agent["org_uuid"], trace_uuid, body.is_correct, body.comment)
     ):
         raise _chat_error(404, "not_found")
+    rescore_for_new_feedback_comment(agent["org_uuid"], trace, body)
     return {"feedback": get_trace(agent["org_uuid"], trace_uuid)["feedback"]}

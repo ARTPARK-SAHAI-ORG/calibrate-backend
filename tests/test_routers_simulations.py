@@ -621,8 +621,8 @@ def test_run_simulation_voice_connection_blocked(client, monkeypatch):
     assert resp.status_code == 400
 
 
-def test_run_simulation_text_default_inputs_blocked(client, monkeypatch):
-    """A connection agent with default_inputs cannot run text sims."""
+def test_run_simulation_text_accepts_default_inputs(client, monkeypatch):
+    """A connection agent with custom fields can run a text simulation."""
     auth = _signup(client)
     h = auth["headers"]
     agent = client.post(
@@ -652,47 +652,15 @@ def test_run_simulation_text_default_inputs_blocked(client, monkeypatch):
     ).json()
 
     monkeypatch.setenv("S3_OUTPUT_BUCKET", "test-bucket")
-    resp = client.post(
-        f"/simulations/{create['uuid']}/run",
-        json={"type": "text"},
-        headers=h,
-    )
-    assert resp.status_code == 400
-
-
-def test_run_simulation_voice_default_inputs_blocked(client, monkeypatch):
-    """A managed agent with default_inputs cannot run voice sims either."""
-    auth = _signup(client)
-    h = auth["headers"]
-    agent = client.post(
-        "/agents",
-        json={
-            "name": f"managed-{uuid.uuid4().hex[:6]}",
-            "type": "agent",
-            "config": {"default_inputs": {"foo": "bar"}},
-        },
-        headers=h,
-    ).json()
-    persona = _create_persona(client, h)
-    scenario = _create_scenario(client, h)
-    create = client.post(
-        "/simulations",
-        json={
-            "name": f"sim-{uuid.uuid4().hex[:6]}",
-            "agent_uuid": agent["uuid"],
-            "persona_uuids": [persona["uuid"]],
-            "scenario_uuids": [scenario["uuid"]],
-        },
-        headers=h,
-    ).json()
-
-    monkeypatch.setenv("S3_OUTPUT_BUCKET", "test-bucket")
-    resp = client.post(
-        f"/simulations/{create['uuid']}/run",
-        json={"type": "voice"},
-        headers=h,
-    )
-    assert resp.status_code == 400
+    with patch("routers.simulations.can_start_simulation_job", return_value=True), patch(
+        "threading.Thread"
+    ):
+        resp = client.post(
+            f"/simulations/{create['uuid']}/run",
+            json={"type": "text"},
+            headers=h,
+        )
+    assert resp.status_code == 200, resp.text
 
 
 @pytest.mark.parametrize("env", [None, {"OPENAI_API_KEY": "sk-org"}])
@@ -740,3 +708,100 @@ def test_simulation_spawns_with_the_workspace_provider_env(sim_type, env):
     assert seen["env"] == env
     # calibrate reads .env from its cwd upward, so it must never run from src/.
     assert Path(seen["cwd"]).name == "output"
+
+
+def _bulk_runs(client, h, n, status="done", details=None):
+    sim = client.post(
+        "/simulations",
+        json={"name": f"sim-{uuid.uuid4().hex[:6]}"},
+        headers=h,
+    ).json()
+    return [
+        db.create_simulation_job(sim["uuid"], "text", status=status, details=details)
+        for _ in range(n)
+    ]
+
+
+def test_bulk_delete_simulation_runs_deletes_every_run(client):
+    h = _signup(client)["headers"]
+    runs = _bulk_runs(client, h, 2) + _bulk_runs(client, h, 1, status="failed")
+    with patch("routers.simulations.try_start_queued_simulation_job") as start:
+        resp = client.post(
+            "/simulations/runs/bulk-delete",
+            json={"run_uuids": runs + [runs[0]]},
+            headers=h,
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"deleted_count": 3}
+    assert all(db.get_simulation_job(r) is None for r in runs)
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", ["unknown", "other_workspace"])
+def test_bulk_delete_simulation_runs_rejects_whole_batch(client, bad):
+    h = _signup(client)["headers"]
+    runs = _bulk_runs(client, h, 2)
+    bad_id = (
+        str(uuid.uuid4())
+        if bad == "unknown"
+        else _bulk_runs(client, _signup(client)["headers"], 1)[0]
+    )
+    resp = client.post(
+        "/simulations/runs/bulk-delete",
+        json={"run_uuids": runs + [bad_id]},
+        headers=h,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["not_found"] == [bad_id]
+    assert resp.json()["detail"]["message"]
+    survivors = runs if bad == "unknown" else runs + [bad_id]
+    assert all(db.get_simulation_job(r) for r in survivors)
+
+
+def test_bulk_delete_simulation_runs_stops_running_runs_and_starts_next_once(client):
+    h = _signup(client)["headers"]
+    running = _bulk_runs(client, h, 2, status="in_progress", details={"pid": 4242})
+    calls = []
+    with patch(
+        "routers.simulations.kill_process_group",
+        side_effect=lambda pid, job: calls.append(("kill", pid, job)),
+    ), patch(
+        "routers.simulations.try_start_queued_simulation_job",
+        side_effect=lambda types: calls.append(
+            ("start", [db.get_simulation_job(r) for r in running])
+        ),
+    ):
+        resp = client.post(
+            "/simulations/runs/bulk-delete",
+            json={"run_uuids": running},
+            headers=h,
+        )
+    assert resp.json() == {"deleted_count": 2}
+    assert calls[:2] == [("kill", 4242, running[0]), ("kill", 4242, running[1])]
+    # The next queued run starts once, after every run is already gone.
+    assert calls[2:] == [("start", [None, None])]
+
+
+def test_bulk_delete_simulation_runs_rejects_empty_list(client):
+    h = _signup(client)["headers"]
+    resp = client.post("/simulations/runs/bulk-delete", json={"run_uuids": []}, headers=h)
+    assert resp.status_code == 422
+
+
+def test_delete_running_simulation_run_without_pid_starts_next(client):
+    h = _signup(client)["headers"]
+    [run] = _bulk_runs(client, h, 1, status="in_progress")
+    with patch("routers.simulations.kill_process_group") as kill, patch(
+        "routers.simulations.try_start_queued_simulation_job"
+    ) as start:
+        resp = client.delete(f"/simulations/run/{run}", headers=h)
+    assert resp.status_code == 200
+    kill.assert_not_called()
+    start.assert_called_once()
+
+
+def test_delete_simulation_run_gone_before_delete_is_404(client):
+    h = _signup(client)["headers"]
+    [run] = _bulk_runs(client, h, 1)
+    with patch("routers.simulations.delete_simulation_job", return_value=False):
+        assert client.delete(f"/simulations/run/{run}", headers=h).status_code == 404
