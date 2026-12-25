@@ -2051,11 +2051,11 @@ def test_simulation_jobs(user):
     )
     assert db.get_simulation_job(j_uuid)["details"] == {"task_id": "t"}
     assert any(
-        j["uuid"] == j_uuid for j in db.get_simulation_jobs_for_simulation(sim_uuid)
+        j["uuid"] == j_uuid for j in db.get_simulation_jobs_summary(sim_uuid)
     )
     assert any(
         j["uuid"] == j_uuid
-        for j in db.get_simulation_jobs_for_simulation(sim_uuid, job_type="text")
+        for j in db.get_simulation_jobs_summary(sim_uuid, job_type="text")
     )
     assert any(j["uuid"] == j_uuid for j in db.get_all_simulation_jobs())
     assert any(j["uuid"] == j_uuid for j in db.get_all_simulation_jobs(job_type="text"))
@@ -3625,3 +3625,43 @@ def test_agent_evaluator_trace_variables_round_trip(user):
 
     db.add_evaluator_to_agent(agent, ev)
     assert db.get_evaluators_for_agent(agent)[0]["trace_variables"] == {}
+
+
+def test_existing_simulation_runs_are_numbered_once():
+    """Runs from before numbers were stored keep the number they showed:
+    oldest first, and the newer row first when two share a created_at."""
+    org_uuid = _u("org")
+    sims = [db.create_simulation(name=_u("sim"), org_uuid=org_uuid) for _ in range(3)]
+    jobs = [db.create_simulation_job(sims[0], "text", status="done") for _ in range(4)]
+    other = db.create_simulation_job(sims[1], "text", status="done")
+    created = ["2024-01-03", "2024-01-01", "2024-01-02", "2024-01-02"]
+    with db.get_db_connection() as conn:
+        for job, day in zip(jobs, created):
+            conn.execute(
+                "UPDATE simulation_jobs SET created_at = ? WHERE uuid = ?", (day, job)
+            )
+        conn.execute("UPDATE simulation_jobs SET run_number = NULL")
+        conn.execute("UPDATE simulations SET last_run_number = 0")
+        conn.execute(
+            "DELETE FROM _schema_migrations WHERE name = ?",
+            (db.SIMULATION_RUN_NUMBER_BACKFILL_MIGRATION,),
+        )
+        conn.commit()
+
+    db.init_db()
+
+    def numbers():
+        return [db.get_simulation_job(j)["run_number"] for j in jobs]
+
+    assert numbers() == [4, 1, 3, 2]
+    assert db.get_simulation_job(other)["run_number"] == 1
+
+    # A restart after a delete does not number the runs again.
+    db.delete_simulation_job(jobs[1])
+    jobs.pop(1)
+    db.init_db()
+    assert numbers() == [4, 3, 2]
+    new = db.create_simulation_job(sims[0], "text", status="done")
+    assert db.get_simulation_job(new)["run_number"] == 5
+    first = db.create_simulation_job(sims[2], "text", status="done")
+    assert db.get_simulation_job(first)["run_number"] == 1

@@ -40,7 +40,6 @@ from db import (
     get_simulation_job,
     update_simulation_job,
     update_simulation_job_visibility,
-    get_simulation_jobs_for_simulation,
     get_simulation_jobs_summary,
     delete_simulation_job,
 )
@@ -871,18 +870,6 @@ def get_simulation_run_status(
             # Try to start the next queued job
             try_start_queued_simulation_job(SIMULATION_JOB_TYPES)
 
-    # Calculate run index based on creation order
-    run_name = "Run 1"  # Default
-    if simulation_id:
-        all_jobs = get_simulation_jobs_for_simulation(simulation_id)
-        # Sort by created_at ASC to get oldest first (Run 1 is the oldest)
-        sorted_jobs = sorted(all_jobs, key=lambda j: j.get("created_at", ""))
-        # Find the index of current job (1-indexed)
-        for idx, j in enumerate(sorted_jobs, start=1):
-            if j["uuid"] == task_id:
-                run_name = f"Run {idx}"
-                break
-
     simulation_results = results.get("simulation_results") or []
 
     # If this is a voice simulation, handle presigned URLs based on status
@@ -934,7 +921,7 @@ def get_simulation_run_status(
 
     return SimulationRunStatusResponse(
         task_id=task_id,
-        name=run_name,
+        name=f"Run {job['run_number']}",
         status=status,
         type=job["type"],
         updated_at=job["updated_at"],
@@ -965,14 +952,6 @@ def get_simulation_runs(
     # Get all jobs for this simulation (slim run-list headers only)
     jobs = get_simulation_jobs_summary(simulation_uuid)
 
-    # Sort by created_at ASC to calculate run index (Run 1 is the oldest)
-    sorted_by_created = sorted(jobs, key=lambda j: j.get("created_at", ""))
-
-    # Create a mapping of job UUID to run index
-    job_to_index = {
-        job["uuid"]: idx for idx, job in enumerate(sorted_by_created, start=1)
-    }
-
     # Sort by updated_at DESC for response (most recently updated first)
     sorted_by_updated = sorted(
         jobs, key=lambda j: j.get("updated_at", ""), reverse=True
@@ -981,7 +960,7 @@ def get_simulation_runs(
     runs = [
         SimulationRunListItem(
             uuid=job["uuid"],
-            name=f"Run {job_to_index[job['uuid']]}",  # Use the index from creation order
+            name=f"Run {job['run_number']}",
             status=job["status"],
             type=job["type"],
             updated_at=job["updated_at"],
@@ -2604,19 +2583,9 @@ def abort_simulation_run(
         abort_details, abort_simulation_results
     )
 
-    # Calculate run name
-    run_name = "Run 1"
-    if simulation_id:
-        all_jobs = get_simulation_jobs_for_simulation(simulation_id)
-        sorted_jobs = sorted(all_jobs, key=lambda j: j.get("created_at", ""))
-        for idx, j in enumerate(sorted_jobs, start=1):
-            if j["uuid"] == job_uuid:
-                run_name = f"Run {idx}"
-                break
-
     return SimulationRunStatusResponse(
         task_id=job_uuid,
-        name=run_name,
+        name=f"Run {simulation_job['run_number']}",
         status=TaskStatus.DONE.value,
         type=simulation_job["type"],
         updated_at=updated_at,

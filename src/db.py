@@ -1227,6 +1227,17 @@ def init_db():
             # Column already exists
             pass
 
+        # The counter lives on the simulation, not in MAX(run_number), so the
+        # number of a deleted newest run is never handed out again.
+        for column_sql in (
+            "ALTER TABLE simulations ADD COLUMN last_run_number INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE simulation_jobs ADD COLUMN run_number INTEGER DEFAULT NULL",
+        ):
+            try:
+                cursor.execute(column_sql)
+            except sqlite3.OperationalError:
+                pass
+
         # Add password_hash column to users table (migration)
         try:
             cursor.execute(
@@ -1976,6 +1987,11 @@ def init_db():
             conn.commit()
             if filled:
                 logger.info(f"Backfilled cost on {filled} agent test job(s)")
+
+        if not _schema_migration_applied(cursor, SIMULATION_RUN_NUMBER_BACKFILL_MIGRATION):
+            _backfill_simulation_run_numbers(cursor)
+            _mark_schema_migration_applied(cursor, SIMULATION_RUN_NUMBER_BACKFILL_MIGRATION)
+            conn.commit()
 
         conn.commit()
 
@@ -3276,6 +3292,34 @@ def _backfill_agent_test_job_cost(cursor: sqlite3.Cursor) -> int:
             )
             filled += 1
     return filled
+
+
+SIMULATION_RUN_NUMBER_BACKFILL_MIGRATION = "backfill_simulation_run_numbers_v1"
+
+
+def _backfill_simulation_run_numbers(cursor: sqlite3.Cursor) -> None:
+    """One-time migration: store the number each simulation run displayed before
+    numbers were stored, which was its place by `created_at`, newer row first
+    on a tie."""
+    cursor.execute(
+        """
+        UPDATE simulation_jobs SET run_number = numbered.n
+        FROM (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY simulation_id ORDER BY created_at, id DESC
+            ) AS n
+            FROM simulation_jobs
+        ) AS numbered
+        WHERE numbered.id = simulation_jobs.id
+        """
+    )
+    cursor.execute(
+        """
+        UPDATE simulations SET last_run_number = (
+            SELECT COUNT(*) FROM simulation_jobs j WHERE j.simulation_id = simulations.uuid
+        )
+        """
+    )
 
 
 FORK_DEFAULT_EVALUATORS_MIGRATION = "fork_default_evaluators_per_org_v1"
@@ -8543,12 +8587,28 @@ def create_simulation_job(
         job_uuid = str(uuid.uuid4())
         details_json = json.dumps(details) if details is not None else None
         results_json = json.dumps(results) if results is not None else None
+        # The UPDATE takes the write lock, so two runs created together cannot
+        # read the same number.
+        cursor.execute(
+            "UPDATE simulations SET last_run_number = last_run_number + 1 WHERE uuid = ?",
+            (simulation_id,),
+        )
         cursor.execute(
             """
-            INSERT INTO simulation_jobs (uuid, simulation_id, type, status, details, results)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO simulation_jobs
+                (uuid, simulation_id, type, status, details, results, run_number)
+            VALUES (?, ?, ?, ?, ?, ?,
+                    (SELECT last_run_number FROM simulations WHERE uuid = ?))
             """,
-            (job_uuid, simulation_id, job_type, status, details_json, results_json),
+            (
+                job_uuid,
+                simulation_id,
+                job_type,
+                status,
+                details_json,
+                results_json,
+                simulation_id,
+            ),
         )
         conn.commit()
         logger.info(
@@ -8578,35 +8638,14 @@ def get_simulation_job(job_uuid: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_simulation_jobs_for_simulation(
-    simulation_id: str, job_type: Optional[str] = None
-) -> List[Dict[str, Any]]:
-    """Get all simulation jobs for a specific simulation, optionally filtered by type."""
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        if job_type:
-            cursor.execute(
-                "SELECT * FROM simulation_jobs WHERE simulation_id = ? AND type = ? ORDER BY created_at DESC",
-                (simulation_id, job_type),
-            )
-        else:
-            cursor.execute(
-                "SELECT * FROM simulation_jobs WHERE simulation_id = ? ORDER BY created_at DESC",
-                (simulation_id,),
-            )
-        rows = cursor.fetchall()
-        return [_parse_simulation_job_row(row) for row in rows]
-
-
 def get_simulation_jobs_summary(
     simulation_id: str, job_type: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """Slim run-list headers for a simulation's jobs. The run-list needs only
-    `uuid/status/type/created_at/updated_at`, so this never reads the heavy
-    `details` (config) nor `results` (full transcript + judge output) blobs.
-    Ordering matches `get_simulation_jobs_for_simulation`."""
+    `uuid/run_number/status/type/created_at/updated_at`, so this never reads the heavy
+    `details` (config) nor `results` (full transcript + judge output) blobs."""
     select = (
-        "SELECT uuid, status, type, created_at, updated_at, id "
+        "SELECT uuid, run_number, status, type, created_at, updated_at, id "
         "FROM simulation_jobs WHERE simulation_id = ?"
     )
     with get_db_connection() as conn:
