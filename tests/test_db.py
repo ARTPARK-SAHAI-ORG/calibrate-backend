@@ -2013,28 +2013,77 @@ def test_agent_test_jobs(user):
     assert db.delete_agent_test_job(j_uuid) is False
 
 
-def test_agent_test_job_position_counts_same_type_oldest_first(user):
-    agent_uuid = db.create_agent(
-        name=_u("pos-agent"), user_id=user["uuid"], org_uuid=user["org_uuid"]
+def test_agent_test_job_numbers_are_separate_per_agent_and_type(user):
+    agents = [
+        db.create_agent(name=_u("num"), user_id=user["uuid"], org_uuid=user["org_uuid"])
+        for _ in range(2)
+    ]
+
+    def number(agent, job_type):
+        job = db.create_agent_test_job(agent_id=agent, job_type=job_type)
+        return db.get_agent_test_job(job)["run_number"]
+
+    assert number(agents[0], "llm-unit-test") == 1
+    assert number(agents[0], "llm-benchmark") == 1
+    assert number(agents[0], "llm-unit-test") == 2
+    assert number(agents[1], "llm-unit-test") == 1
+
+
+def test_agent_test_jobs_created_together_get_different_numbers(user):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    agent = db.create_agent(
+        name=_u("num"), user_id=user["uuid"], org_uuid=user["org_uuid"]
     )
-    first = db.create_agent_test_job(agent_id=agent_uuid, job_type="llm-unit-test")
-    bench = db.create_agent_test_job(agent_id=agent_uuid, job_type="llm-benchmark")
-    second = db.create_agent_test_job(agent_id=agent_uuid, job_type="llm-unit-test")
+    barrier = Barrier(8)
 
-    # Runs and benchmarks are counted separately, and rows sharing a
-    # second-resolution `created_at` fall back to insertion order.
-    assert db.get_agent_test_job_position(first) == 1
-    assert db.get_agent_test_job_position(second) == 2
-    assert db.get_agent_test_job_position(bench) == 1
+    def create(_):
+        barrier.wait()
+        return db.create_agent_test_job(agent, "llm-unit-test", status="done")
 
-    # Another agent's runs never count towards this one.
-    other_agent = db.create_agent(
-        name=_u("pos-agent-2"), user_id=user["uuid"], org_uuid=user["org_uuid"]
+    with ThreadPoolExecutor(8) as pool:
+        jobs = list(pool.map(create, range(8)))
+    numbers = [db.get_agent_test_job(j)["run_number"] for j in jobs]
+    assert sorted(numbers) == list(range(1, 9))
+
+
+def test_existing_agent_test_runs_are_numbered_once(user):
+    """Runs from before numbers were stored keep the number they showed:
+    oldest first, and the older row first when two share a created_at."""
+    agent = db.create_agent(
+        name=_u("num"), user_id=user["uuid"], org_uuid=user["org_uuid"]
     )
-    other = db.create_agent_test_job(agent_id=other_agent, job_type="llm-unit-test")
-    assert db.get_agent_test_job_position(other) == 1
+    runs = [db.create_agent_test_job(agent, "llm-unit-test", "done") for _ in range(4)]
+    bench = db.create_agent_test_job(agent, "llm-benchmark", "done")
+    created = ["2024-01-03", "2024-01-01", "2024-01-02", "2024-01-02"]
+    with db.get_db_connection() as conn:
+        for job, day in zip(runs, created):
+            conn.execute(
+                "UPDATE agent_test_jobs SET created_at = ? WHERE uuid = ?", (day, job)
+            )
+        conn.execute("UPDATE agent_test_jobs SET run_number = NULL")
+        conn.execute("UPDATE agents SET last_run_number = 0, last_benchmark_number = 0")
+        conn.execute(
+            "DELETE FROM _schema_migrations WHERE name = ?",
+            (db.RUN_NUMBER_BACKFILL_MIGRATION,),
+        )
+        conn.commit()
 
-    assert db.get_agent_test_job_position(str(_uuid.uuid4())) == 0
+    db.init_db()
+
+    def number(job):
+        return db.get_agent_test_job(job)["run_number"]
+
+    assert [number(j) for j in runs] == [4, 1, 2, 3]
+    assert number(bench) == 1
+
+    # A restart after a delete does not number the runs again.
+    db.delete_agent_test_job(runs[1])
+    db.init_db()
+    assert [number(j) for j in (runs[0], runs[2], runs[3])] == [4, 2, 3]
+    assert number(db.create_agent_test_job(agent, "llm-unit-test", "done")) == 5
+    assert number(db.create_agent_test_job(agent, "llm-benchmark", "done")) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -3644,7 +3693,7 @@ def test_existing_simulation_runs_are_numbered_once():
         conn.execute("UPDATE simulations SET last_run_number = 0")
         conn.execute(
             "DELETE FROM _schema_migrations WHERE name = ?",
-            (db.SIMULATION_RUN_NUMBER_BACKFILL_MIGRATION,),
+            (db.RUN_NUMBER_BACKFILL_MIGRATION,),
         )
         conn.commit()
 
