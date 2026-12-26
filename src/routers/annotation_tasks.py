@@ -381,7 +381,7 @@ class TaskSummaryResponse(BaseModel):
         description="The annotators who labelled or commented on items in the task, stable across pages"
     )
     rows: List[Dict[str, Any]] = Field(
-        description="One row per item, evaluator, and version on this page, with the evaluator's value and each annotator's label. `item_added_at` is when the row was added (ISO 8601 UTC). Each label's `answered_at` is when the annotator first gave it in their latest labelling job, and editing does not change it"
+        description="One row per item, evaluator, and version on this page, with the evaluator's value and each annotator's label. A row with `evaluator_reasoning` and no `evaluator_value` is one the evaluator could not run on, and the reasoning says why. `item_added_at` is when the row was added (ISO 8601 UTC). Each label's `answered_at` is when the annotator first gave it in their latest labelling job, and editing does not change it"
     )
     item_comments: Optional[Dict[str, Any]] = Field(
         default=None,
@@ -3566,7 +3566,7 @@ def task_summary(
     # response per distinct version that has run, so re-running on a new
     # version doesn't hide the previous version's results.
     latest_run: Dict[tuple, Dict[str, Any]] = {}
-    latest_run_ts: Dict[tuple, str] = {}
+    latest_run_rank: Dict[tuple, Tuple[bool, str]] = {}
     versions_by_evaluator: Dict[str, set] = {}
     # Total runs per evaluator across ALL versions, restricted to the items
     # currently in scope (honors `item_id` and `q`; ignores pagination so the
@@ -3592,14 +3592,18 @@ def task_summary(
             run_count_by_evaluator[ev_id] = (
                 run_count_by_evaluator.get(ev_id, 0) + 1
             )
-        # A failed re-run must not blank the score, matching /agreement.
-        if _extract_answer(r.get("value")) is None:
+        # A re-run with no score must not blank an earlier one, matching
+        # /agreement. Why an evaluator could not run is kept when it never
+        # scored the item; a failed run is not kept at all.
+        value = r.get("value")
+        scored = _extract_answer(value) is not None
+        if not scored and not (isinstance(value, dict) and value.get("skipped")):
             continue
-        ts = r.get("completed_at") or r.get("created_at") or ""
+        rank = (scored, r.get("completed_at") or r.get("created_at") or "")
         slot = (r_item_id, ev_id, v_id)
-        if slot not in latest_run_ts or ts > latest_run_ts[slot]:
+        if slot not in latest_run_rank or rank > latest_run_rank[slot]:
             latest_run[slot] = r
-            latest_run_ts[slot] = ts
+            latest_run_rank[slot] = rank
 
     # Always include the live version of each linked evaluator, even if it
     # hasn't run yet — that keeps a baseline "current version" row in the

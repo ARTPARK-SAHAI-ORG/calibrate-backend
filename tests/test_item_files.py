@@ -266,6 +266,21 @@ def test_run_scores_the_right_items_and_records_why_it_left_the_others(client, a
 
     summary = client.get(f"/annotation-tasks/{task}/summary", headers=account).json()
     assert [e["run_count"] for e in summary["evaluators"]] == [2]
+    rows = {r["item_id"]: (r["evaluator_value"], r["evaluator_reasoning"]) for r in summary["rows"]}
+    assert rows[ids[0]] == (None, REASON + "images")
+    assert rows[ids[1]][0] is not None
+
+    # An image added later does not hide the score the item already has.
+    client.put(
+        f"/annotation-tasks/{task}/items",
+        json={"updates": [{"uuid": ids[1], "payload": {"name": "text", "transcript": [_turn("", file), reply]}}]},
+        headers=account,
+    ).raise_for_status()
+    with patch("annotation_eval_runner.get_s3_client"), patch("annotation_eval_runner.upload_file_to_s3"):
+        rerun = _run(client, account, task, evaluator)
+    assert {r["item_id"]: r["value"] for r in rerun["runs"]}[ids[1]]["skipped"] is True
+    summary = client.get(f"/annotation-tasks/{task}/summary", headers=account).json()
+    assert {r["item_id"]: (r["evaluator_value"], r["evaluator_reasoning"]) for r in summary["rows"]} == rows
 
 
 def test_run_finishes_when_no_item_can_be_judged(client, account):
