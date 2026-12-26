@@ -5234,3 +5234,135 @@ def test_bulk_delete_annotation_tasks(client):
     again = client.post("/annotation-tasks/bulk-delete", json={"task_uuids": [a]}, headers=h)
     assert again.json() == {"deleted_count": 0}
     assert client.post("/annotation-tasks/bulk-delete", json={"task_uuids": []}, headers=h).status_code == 422
+
+
+def _cannot_rate(reason="The audio is silent", **extra):
+    return {
+        "evaluator_id": None,
+        "value": {"cannot_rate": True, "cannot_rate_reason": reason, **extra},
+    }
+
+
+def _save(client, job, item_id, entries):
+    return client.post(
+        f"/public/annotation-jobs/{job['public_token']}/annotations",
+        json={"item_id": item_id, "annotations": entries},
+    )
+
+
+def test_cannot_rate_needs_a_reason_on_the_row_level_entry(client):
+    _, ev_id, _, item_id, (job, _) = _one_item_job_pair(client)
+    on_evaluator = {**_cannot_rate(), "evaluator_id": ev_id}
+    no_reason = {"evaluator_id": None, "value": {"cannot_rate": True}}
+    with_answer = _cannot_rate(value=True)
+    for entry in (on_evaluator, no_reason, with_answer, _cannot_rate("  ")):
+        assert _save(client, job, item_id, [entry]).status_code == 422
+    assert client.get(f"/public/annotation-jobs/{job['public_token']}").json()["annotations"] == []
+
+
+def test_cannot_rate_finishes_the_item_and_withdraws_its_answers(client):
+    h, ev_id, task_uuid, item_id, (job_a, job_b) = _one_item_job_pair(client)
+    answer = {"evaluator_id": ev_id, "value": {"value": True}}
+    for job in (job_a, job_b):
+        assert _save(client, job, item_id, [answer]).json()["status"] == "completed"
+
+    def human_agreement():
+        body = client.get(f"/annotation-tasks/{task_uuid}/agreement", headers=h).json()
+        ev = body["evaluators"][0]
+        return body["human_human"]["pair_count"], ev["human_result"]["count"]
+
+    assert human_agreement() == (1, 2)
+
+    marked = _save(client, job_a, item_id, [_cannot_rate(comment="see the log")])
+    assert marked.json()["status"] == "completed"
+    assert human_agreement() == (0, 1)
+    account = client.get("/annotation-agreement", headers=h)
+    assert account.status_code == 200
+    person = client.get(f"/annotators/{job_a['annotator_id']}", headers=h).json()
+    assert person["stats"]["pair_count"] == 0
+    assert person["jobs"][0]["completed_item_count"] == 1
+    listed = client.get(
+        f"/annotation-tasks/{task_uuid}/items/{item_id}/annotations", headers=h
+    ).json()
+    assert {(a["annotator_id"], a["evaluator_id"]) for a in listed} == {
+        (job_a["annotator_id"], None),
+        (job_b["annotator_id"], ev_id),
+    }
+
+    summary = _summary(client, h, task_uuid)
+    assert summary["cannot_rate_items"] == {
+        item_id: {job_a["annotator_id"]: "The audio is silent"}
+    }
+    assert summary["item_comments"] == {item_id: {job_a["annotator_id"]: "see the log"}}
+    assert summary["rows"][0]["annotations"][job_a["annotator_id"]] is None
+    assert {a["uuid"] for a in summary["annotators"]} == {
+        job_a["annotator_id"],
+        job_b["annotator_id"],
+    }
+    assert _summary(client, h, task_uuid, compact=True)["cannot_rate_items"] is None
+
+    # The answers were kept, so taking the mark off brings them back.
+    unmarked = _save(client, job_a, item_id, [{"evaluator_id": None, "value": None}])
+    assert unmarked.json()["status"] == "completed"
+    assert human_agreement() == (1, 2)
+    assert _summary(client, h, task_uuid)["cannot_rate_items"] == {}
+
+
+def test_cannot_rate_alone_completes_a_job_and_removing_it_reopens(client):
+    h, _, task_uuid, item_id, (job, _) = _one_item_job_pair(client)
+
+    def progress():
+        jobs = client.get(f"/annotation-tasks/{task_uuid}", headers=h).json()["jobs"]
+        found = next(j for j in jobs if j["uuid"] == job["uuid"])
+        return found["status"], found["completed_item_count"]
+
+    assert _save(client, job, item_id, [_cannot_rate()]).json()["status"] == "completed"
+    assert progress() == ("completed", 1)
+    _save(client, job, item_id, [{"evaluator_id": None, "value": None}])
+    assert progress() == ("in_progress", 0)
+
+
+def test_cannot_rate_withdraws_an_overall_answer_from_an_earlier_job(client):
+    h, _, task_uuid, item_id, (job_a, job_b) = _one_item_job_pair(client)
+    later = client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [job_a["annotator_id"]], "item_ids": [item_id]},
+        headers=h,
+    ).json()["jobs"][0]
+    overall = {"evaluator_id": None, "value": {"value": True}}
+    for job in (job_a, job_b):
+        assert _save(client, job, item_id, [overall]).status_code == 200
+
+    def pairs():
+        body = client.get(f"/annotation-tasks/{task_uuid}/agreement", headers=h).json()
+        return body["human_human"]["pair_count"]
+
+    assert pairs() == 1
+    assert _save(client, later, item_id, [_cannot_rate()]).status_code == 200
+    assert pairs() == 0
+
+
+def test_whichever_came_last_counts_across_jobs_of_one_annotator(client):
+    h, ev_id, task_uuid, item_id, (first, _) = _one_item_job_pair(client)
+    second = client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [first["annotator_id"]], "item_ids": [item_id]},
+        headers=h,
+    ).json()["jobs"][0]
+    answer = {"evaluator_id": ev_id, "value": {"value": True}}
+    _save(client, first, item_id, [answer])
+    _save(client, second, item_id, [_cannot_rate()])
+
+    def set_time(job, when):
+        _run_sql("UPDATE annotations SET updated_at = ? WHERE job_id = ?", when, job["uuid"])
+
+    def outcome():
+        body = _summary(client, h, task_uuid)
+        cell = body["rows"][0]["annotations"][first["annotator_id"]]
+        return bool(body["cannot_rate_items"]), cell and cell["value"]
+
+    set_time(first, "2026-01-01 00:00:00")
+    set_time(second, "2026-01-02 00:00:00")
+    assert outcome() == (True, None)
+    set_time(first, "2026-01-03 00:00:00")
+    assert outcome() == (False, True)

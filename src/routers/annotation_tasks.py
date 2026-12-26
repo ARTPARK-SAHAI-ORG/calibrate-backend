@@ -366,6 +366,10 @@ class TaskSummaryResponse(BaseModel):
         default=None,
         description="Annotator comments, keyed by item ID",
     )
+    cannot_rate_items: Optional[Dict[str, Dict[str, str]]] = Field(
+        default=None,
+        description="Items an annotator marked as ones they cannot rate, keyed by item ID, then annotator ID, with the reason they gave. That annotator's labels on the item are left out of `rows` and of every agreement number",
+    )
     pagination: PaginationMeta = Field(
         description="Where this page sits in the full item list"
     )
@@ -444,9 +448,11 @@ _SummaryProjection = make_projection_params(
         "evaluators[].versions[].output_config",
         "evaluators[].versions[].variables",
         "item_comments",
+        "cannot_rate_items",
     ]
 )
 from annotation_metrics import (
+    cannot_rate_reason,
     agreement_and_kappa_between_judge_and_annotators,
     agreement_response,
     judge_and_annotators_agreement_on_item,
@@ -3513,6 +3519,8 @@ def task_summary(
     # per-evaluator path — the per-item filter is applied later, only to
     # the response block.
     all_item_comments: Dict[str, Dict[str, str]] = {}
+    # (item, annotator) -> reason.
+    cannot_rate: Dict[tuple, str] = {}
     for a in annotations:
         annotator_id = a.get("annotator_id")
         ev_id = a.get("evaluator_id")
@@ -3520,6 +3528,9 @@ def task_summary(
         if not annotator_id or not a_item_id:
             continue
         if ev_id is None:
+            reason = cannot_rate_reason(a)
+            if reason is not None:
+                cannot_rate[(a_item_id, annotator_id)] = reason
             value = a.get("value")
             comment: Optional[str] = None
             if isinstance(value, dict):
@@ -3539,14 +3550,20 @@ def task_summary(
             continue
         latest_ann[(a_item_id, ev_id, annotator_id)] = a
 
-    # Annotator union — those with ≥1 (item, evaluator) annotation OR ≥1
-    # free-text comment anywhere in this task. Stays task-wide even when
+    # The reader only returns judgements saved after a mark, so one still here
+    # means the annotator went on to rate the item in a later job.
+    for a_item_id, _, annotator_id in latest_ann:
+        cannot_rate.pop((a_item_id, annotator_id), None)
+
+    # Annotator union — those with ≥1 (item, evaluator) annotation, free-text
+    # comment or item they could not rate anywhere in this task. Stays task-wide even when
     # `item_id` is set, matching the docstring contract. Stable ordering by
     # name then uuid. Single bulk lookup replaces the per-annotator
     # `get_annotator(aid)` round-trips.
     annotator_ids = list(
         {key[2] for key in latest_ann.keys()}
         | {aid for cells in all_item_comments.values() for aid in cells.keys()}
+        | {aid for _, aid in cannot_rate}
     )
     annotator_rows = get_annotators_by_uuids(annotator_ids)
     annotators: List[Dict[str, Any]] = [
@@ -3842,6 +3859,11 @@ def task_summary(
         if surviving_cells:
             item_comments[cmt_item_id] = surviving_cells
 
+    cannot_rate_items: Dict[str, Dict[str, str]] = {}
+    for (a_item_id, annotator_id), reason in cannot_rate.items():
+        if a_item_id in paged_item_ids and annotator_id in surviving_annotator_ids:
+            cannot_rate_items.setdefault(a_item_id, {})[annotator_id] = reason
+
     response: Dict[str, Any] = {
         "task_id": task_uuid,
         "task_type": task["type"],
@@ -3849,6 +3871,7 @@ def task_summary(
         "annotators": annotators,
         "rows": rows,
         "item_comments": item_comments,
+        "cannot_rate_items": cannot_rate_items,
         "pagination": {
             "total": total_items,
             "limit": pagination.limit,

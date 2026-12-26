@@ -15,7 +15,15 @@ from calibrate_agent.chat import agent_reply
 from calibrate_agent.connections import TextAgentConnection
 from fastapi import APIRouter, Depends, HTTPException, Query, Path
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    model_validator,
+)
 
 from db import (
     DEFAULT_EVALUATORS_SEED,
@@ -119,6 +127,7 @@ from routers.annotation_tasks import (
     _human_agreement_for_run,
     _shape_eval_job_for_response,
 )
+from annotation_metrics import cannot_rate_reason
 from annotation_eval_runner import (
     ANNOTATION_EVAL_JOB_TYPE,
     required_evaluator_ids_for_item,
@@ -1053,6 +1062,15 @@ class PublicAnnotationValue(BaseModel):
     comment: Optional[str] = Field(
         None, description="A note on the row, carried by the row-level entry"
     )
+    cannot_rate: Optional[StrictBool] = Field(
+        None,
+        description="`true` marks the item as one the annotator cannot rate. Carried by the row-level entry only. The item then counts as done and the annotator's judgements on it are left out of every score",
+    )
+    cannot_rate_reason: Optional[str] = Field(
+        None,
+        description="Why the item cannot be rated. Required when `cannot_rate` is `true`",
+        examples=["The recording is silent"],
+    )
 
 
 class PublicAnnotationEntry(BaseModel):
@@ -1066,6 +1084,18 @@ class PublicAnnotationEntry(BaseModel):
     value: Optional[PublicAnnotationValue] = Field(
         None, description="Judgement to record. `null` removes the stored judgement"
     )
+
+    @model_validator(mode="after")
+    def _check_cannot_rate(self):
+        if self.value is None or not self.value.cannot_rate:
+            return self
+        if self.evaluator_id is not None:
+            raise ValueError("`cannot_rate` goes on the row-level entry, with no `evaluator_id`")
+        if self.value.value is not None:
+            raise ValueError("`cannot_rate` cannot be sent with a `value`")
+        if not (self.value.cannot_rate_reason or "").strip():
+            raise ValueError("`cannot_rate_reason` is required when `cannot_rate` is true")
+        return self
 
 
 class PublicAnnotationUpsertRequest(BaseModel):
@@ -1151,7 +1181,8 @@ def upsert_public_annotations(
     # set again when the job is next fully filled.
     # Both the items AND the evaluator set are read from the job's snapshot
     # so post-creation link/unlink on the parent task can't shift the
-    # completion bar under the annotator.
+    # completion bar under the annotator. An item marked as one the annotator
+    # cannot rate needs no answers.
     job_items = get_job_items(job["uuid"])
     required_evaluators = [
         ev for ev in get_evaluators_for_job(job["uuid"]) if not ev["is_optional"]
@@ -1162,9 +1193,13 @@ def upsert_public_annotations(
         for a in job_annotations
         if a.get("evaluator_id") is not None
     }
+    cannot_rate_item_ids = {
+        a["item_id"] for a in job_annotations if cannot_rate_reason(a) is not None
+    }
     expected_pairs = {
         (it["uuid"], ev_id)
         for it in job_items
+        if it["uuid"] not in cannot_rate_item_ids
         for ev_id in required_evaluator_ids_for_item(it, required_evaluators)
     }
     items_touched = {a["item_id"] for a in job_annotations}
