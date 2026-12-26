@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -4948,9 +4949,13 @@ def test_trace_ids_build_conversation_items(client):
             output={"tool_calls": [{"tool": "book", "arguments": {"id": 1}, "output": {"ok": True}}]},
         ),
     )
-    res = _add_traces(client, h, task_uuid, [reply["uuid"], tool_only["uuid"], reply["uuid"]])
+    reply_only = _post_trace(client, h, _payload(agent_id, _mid(), output={"response": "At 14 weeks."}))
+    res = _add_traces(
+        client, h, task_uuid,
+        [reply["uuid"], tool_only["uuid"], reply["uuid"], reply_only["uuid"]],
+    )
     assert res.status_code == 200, res.text
-    assert res.json()["count"] == 2
+    assert res.json()["count"] == 3
     assert res.json()["skipped_trace_ids"] == []
 
     items = _items_by_name(client, h, task_uuid)
@@ -4959,22 +4964,17 @@ def test_trace_ids_build_conversation_items(client):
         "name": reply["uuid"],
         "chat_history": [
             {"role": "user", "content": "When is my daughter's next vaccination?"},
-            {
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "output-tool-call-0",
-                    "type": "function",
-                    "function": {"name": "get_schedule", "arguments": '{"child_age_weeks":14}'},
-                }],
-            },
         ],
         "agent_response": "Aapki beti ka agla vaccination 14 weeks pe hai.",
+        "expected_tool_calls": [],
+        "actual_tool_calls": reply_trace["output"]["tool_calls"],
         "evaluator_variables": {
             filled: {"criteria": "Aapki beti ka agla vaccination 14 weeks pe hai."},
             not_held: {"note": ""},
             not_chosen: {"why": ""},
         },
     }
+    assert (reply_item["is_tool_call"], reply_item["has_reply"]) == (True, True)
     assert reply_item["metadata"] == [
         {"key": "gen_ai.request.model", "value": "gpt-4"},
         {"key": "conversation_id", "value": "conv-1"},
@@ -4990,6 +4990,9 @@ def test_trace_ids_build_conversation_items(client):
         "expected_tool_calls": [],
         "actual_tool_calls": [{"tool": "book", "arguments": {"id": 1}, "output": {"ok": True}}],
     }
+    reply_only_item = items[reply_only["uuid"]]
+    assert "actual_tool_calls" not in reply_only_item["payload"]
+    assert (reply_only_item["is_tool_call"], reply_only_item["has_reply"]) == (False, True)
     assert any(e["evaluator_type"] == "tool-call" for e in _task_evaluators(client, h, task_uuid))
 
     again = _add_traces(client, h, task_uuid, [reply["uuid"]])
@@ -5027,6 +5030,8 @@ def test_trace_ids_build_basic_agent_items_and_skip_empty_ones(client):
         "name": reply["uuid"],
         "input": prompt,
         "output": "Aapki beti ka agla vaccination 14 weeks pe hai.",
+        "expected_tool_calls": [],
+        "actual_tool_calls": [{"tool": "get_schedule", "arguments": {"child_age_weeks": 14}}],
         "evaluator_variables": {},
     }
     assert items[tool_only["uuid"]]["payload"] == {
@@ -5040,6 +5045,20 @@ def test_trace_ids_build_basic_agent_items_and_skip_empty_ones(client):
     only_empty = _add_traces(client, h, _task_of_type(client, h, "llm-general"), [empty["uuid"]])
     assert only_empty.status_code == 400
     assert only_empty.json()["detail"] == "None of these traces has anything to label"
+
+
+def test_trace_ids_keep_a_basic_agents_reply_and_tool_calls(client):
+    h = _signup(client)["headers"]
+    agent_id = _create_agent(client, h, interaction_type="general")["uuid"]
+    task_uuid = _task_of_type(client, h, "llm-general")
+    output = {"response": "Booked.", "tool_calls": [{"tool": "book", "arguments": {"id": 1}}]}
+    trace = _post_trace(client, h, _general_payload(agent_id, _mid(), output=output))
+
+    assert _add_traces(client, h, task_uuid, [trace["uuid"]]).status_code == 200
+    item = _items_by_name(client, h, task_uuid)[trace["uuid"]]
+    assert item["payload"]["output"] == "Booked."
+    assert item["payload"]["actual_tool_calls"] == output["tool_calls"]
+    assert (item["is_tool_call"], item["has_reply"]) == (True, True)
 
 
 def test_trace_ids_refusals(client):
@@ -5079,13 +5098,16 @@ def test_trace_ids_keep_tool_outputs_and_refuse_ones_too_long(client):
 
     kept = with_tool_output({"weeks": 14})
     assert _add_traces(client, h, task_uuid, [kept]).status_code == 200
-    assert _items_by_name(client, h, task_uuid)[kept]["payload"]["chat_history"][-1] == {
-        "role": "tool",
-        "tool_call_id": "output-tool-call-0",
-        "content": '{"weeks":14}',
-    }
+    assert _items_by_name(client, h, task_uuid)[kept]["payload"]["actual_tool_calls"] == [
+        {"tool": "get_schedule", "arguments": {}, "output": {"weeks": 14}}
+    ]
 
-    too_long = with_tool_output("x" * 60_000)
+    too_long = with_tool_output({"weeks": 14})
+    _run_sql(
+        "UPDATE traces SET input = ? WHERE uuid = ?",
+        json.dumps([{"role": "user", "content": "x" * 60_000}]),
+        too_long,
+    )
     res = _add_traces(client, h, task_uuid, [too_long])
     assert res.status_code == 400
     assert res.json()["detail"] == (
