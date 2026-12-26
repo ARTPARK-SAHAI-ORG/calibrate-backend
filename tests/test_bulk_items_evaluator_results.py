@@ -522,3 +522,52 @@ def test_a_rolled_back_request_leaves_no_run(client, monkeypatch):
         client.get(f"/annotation-tasks/{task}/evaluator-runs", headers=h).json()["runs"]
         == []
     )
+
+
+def test_human_score_must_be_an_option_of_the_rating(client):
+    """The labelling form has no button for 2 on a 1, 3, 5 rating."""
+    h = _signup(client)
+    ev = client.post(
+        "/evaluators",
+        json={
+            "name": "Answer quality",
+            "evaluator_type": "llm",
+            "data_type": "text",
+            "output_type": "rating",
+            "version": {
+                "judge_model": "openai/gpt-4.1",
+                "system_prompt": "Rate the reply",
+                "output_config": {
+                    "scale": [
+                        {"value": 1, "name": "Bad"},
+                        {"value": 3, "name": "Okay"},
+                        {"value": 5, "name": "Good"},
+                    ]
+                },
+            },
+        },
+        headers=h,
+    ).json()["uuid"]
+    task = _task(client, h, ev)
+    annotator = client.post("/annotators", json={"name": "Meera"}, headers=h).json()[
+        "uuid"
+    ]
+
+    def upload(value):
+        return client.post(
+            f"/annotation-tasks/{task}/items",
+            json={
+                "annotator_id": annotator,
+                "items": [_item(annotations={ev: {"value": value}})],
+            },
+            headers=h,
+        )
+
+    for wrong in (2, True, "3", None):
+        refused = upload(wrong)
+        assert refused.status_code == 400, wrong
+        assert "Use one of [1, 3, 5]" in refused.json()["detail"]
+    items = client.get(f"/annotation-tasks/{task}/items", headers=h).json()
+    assert items == []
+
+    assert upload(3).status_code == 200

@@ -23,6 +23,7 @@ rsync -a --delete \
   --exclude '.git' \
   --exclude '.speakeasyignore' \
   --exclude 'README.md' \
+  --exclude 'LICENSE' \
   "$SRC_DIR/" "$WORKDIR/repo/"
 
 cd "$WORKDIR/repo"

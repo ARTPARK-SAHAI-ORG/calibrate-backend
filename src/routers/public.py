@@ -24,7 +24,6 @@ from db import (
     get_job_by_share_token,
     get_agent_test_job_by_share_token,
     get_simulation_job_by_share_token,
-    get_simulation_jobs_for_simulation,
     get_annotation_job_by_token,
     get_annotation_job_by_view_token,
     get_annotation_task,
@@ -71,6 +70,7 @@ from utils import (
     env_int,
     public_url_error,
     with_calibrate_eval_header,
+    agent_system_prompt,
     TaskStatus,
     AnnotationStatus,
     SimulationRunType,
@@ -437,19 +437,6 @@ def _build_simulation_results_with_presigned_urls(
             logger.warning(f"Failed to generate audio URLs for public endpoint: {exc}")
 
     return simulation_results
-
-
-def _get_simulation_run_name(job: Dict[str, Any]) -> str:
-    """Return 'Run N' by looking at the job's position among sibling jobs."""
-    simulation_id = job.get("simulation_id")
-    if not simulation_id:
-        return "Run 1"
-    all_jobs = get_simulation_jobs_for_simulation(simulation_id)
-    sorted_jobs = sorted(all_jobs, key=lambda j: j.get("created_at", ""))
-    for idx, j in enumerate(sorted_jobs, start=1):
-        if j["uuid"] == job["uuid"]:
-            return f"Run {idx}"
-    return "Run 1"
 
 
 def _ensure_valid_public_share_token(share_token: str) -> None:
@@ -841,11 +828,9 @@ def get_public_simulation_run(
         job.get("details") or {}, simulation_results
     )
 
-    run_name = _get_simulation_run_name(job)
-
     return PublicSimulationRunResponse(
         task_id=task_id,
-        name=run_name,
+        name=f"Run {job['run_number']}",
         status=status,
         type=job["type"],
         updated_at=job["updated_at"],
@@ -1012,6 +997,7 @@ def _build_annotation_job_payload(
             "created_at": job["created_at"],
             "completed_at": job.get("completed_at"),
             "comments_enabled": bool(job.get("comments_enabled", 1)),
+            "show_rating_scores": bool(job.get("show_rating_scores", 1)),
             "reasoning_mode": job_reasoning_mode,
         },
         "annotator": {
@@ -1356,7 +1342,7 @@ def _prepare_chat_reply(
         if org_env is not None and not api_key:
             raise _chat_error(503, "agent_unavailable")
         chat["llm"] = {
-            "system_prompt": config.get("system_prompt", ""),
+            "system_prompt": agent_system_prompt(config),
             "tools": build_tool_configs(get_tools_for_agent(agent["uuid"])),
             "model": llm.get("model", default_agent_llm_model()),
             "provider": provider,

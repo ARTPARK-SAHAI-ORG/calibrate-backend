@@ -5505,3 +5505,86 @@ def test_build_calibrate_config_model_fallback_is_the_default_agent_model(monkey
     monkeypatch.setenv("DEFAULT_AGENT_LLM_MODEL", "openai/gpt-5.4-mini")
     config, _ = _build_calibrate_config({"type": "agent", "uuid": "a", "config": {}}, [])
     assert config["params"]["model"] == "openai/gpt-5.4-mini"
+
+
+def test_build_calibrate_config_gives_the_model_the_knowledge_base():
+    """A run freezes this config, so the run keeps the knowledge base it used."""
+    import uuid as _uuid
+    from routers.agent_tests import _build_calibrate_config
+
+    agent = {
+        "uuid": str(_uuid.uuid4()),
+        "type": "agent",
+        "config": {"system_prompt": "Be brief.", "knowledge_base": {"text": "Open 9 to 5."}},
+    }
+    config, _ = _build_calibrate_config(agent, [])
+    assert config["system_prompt"].startswith("Be brief.\n\n# Knowledge base")
+    assert config["system_prompt"].endswith("Open 9 to 5.")
+
+
+def _names_everywhere(client, h, agent_uuid):
+    """Each run's name, checked to be the same in both lists and on its own page."""
+    names = {}
+    for path in (f"/agent-tests/agent/{agent_uuid}/runs", "/agent-tests/runs"):
+        items = client.get(path, headers=h).json()["items"]
+        found = {i["uuid"]: i["name"] for i in items}
+        assert not names or found == names
+        names = found
+    for job_uuid, name in names.items():
+        kind = "benchmark" if name.startswith("Benchmark") else "run"
+        detail = client.get(f"/agent-tests/{kind}/{job_uuid}", headers=h).json()
+        assert detail["name"] == name
+    return names
+
+
+def test_deleting_agent_test_runs_keeps_the_other_names(client):
+    h = _signup(client)["headers"]
+    agent = _create_agent(client, h)["uuid"]
+    runs = [
+        db.create_agent_test_job(agent, "llm-unit-test", status="done")
+        for _ in range(3)
+    ]
+    benches = [
+        db.create_agent_test_job(agent, "llm-benchmark", status="done")
+        for _ in range(3)
+    ]
+
+    db.delete_agent_test_job(runs[0])
+    db.delete_agent_test_job(benches[1])
+    expected = {
+        runs[1]: "Run 2",
+        runs[2]: "Run 3",
+        benches[0]: "Benchmark 1",
+        benches[2]: "Benchmark 3",
+    }
+    assert _names_everywhere(client, h, agent) == expected
+
+    for job, path in ((runs[2], "test-run"), (benches[2], "benchmark")):
+        token = str(uuid.uuid4())
+        db.update_agent_test_job_visibility(job, True, token)
+        shared = client.get(f"/public/{path}/{token}").json()
+        assert shared["name"] == expected[job]
+
+    # Clearing a typed name gives back the stored number.
+    client.patch(
+        f"/agent-tests/run/{runs[2]}/name", json={"name": "Nightly"}, headers=h
+    )
+    cleared = client.patch(f"/agent-tests/run/{runs[2]}/name", json={}, headers=h)
+    assert cleared.json()["name"] == "Run 3"
+
+
+def test_deleted_newest_agent_test_run_number_is_not_reused(client):
+    h = _signup(client)["headers"]
+    agent = _create_agent(client, h)["uuid"]
+    for job_type in ("llm-unit-test", "llm-benchmark"):
+        db.create_agent_test_job(agent, job_type, status="done")
+        db.delete_agent_test_job(
+            db.create_agent_test_job(agent, job_type, status="done")
+        )
+        db.create_agent_test_job(agent, job_type, status="done")
+    assert sorted(_names_everywhere(client, h, agent).values()) == [
+        "Benchmark 1",
+        "Benchmark 3",
+        "Run 1",
+        "Run 3",
+    ]

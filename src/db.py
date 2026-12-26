@@ -1006,6 +1006,7 @@ def init_db():
                 public_token TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'pending',
                 comments_enabled INTEGER NOT NULL DEFAULT 1,
+                show_rating_scores INTEGER NOT NULL DEFAULT 1,
                 reasoning_mode TEXT NOT NULL DEFAULT 'optional',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP,
@@ -1227,6 +1228,20 @@ def init_db():
             # Column already exists
             pass
 
+        # The counters live on the parent, not in MAX(run_number), so the
+        # number of a deleted newest run is never handed out again.
+        for column_sql in (
+            "ALTER TABLE simulations ADD COLUMN last_run_number INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE simulation_jobs ADD COLUMN run_number INTEGER DEFAULT NULL",
+            "ALTER TABLE agents ADD COLUMN last_run_number INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE agents ADD COLUMN last_benchmark_number INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE agent_test_jobs ADD COLUMN run_number INTEGER DEFAULT NULL",
+        ):
+            try:
+                cursor.execute(column_sql)
+            except sqlite3.OperationalError:
+                pass
+
         # Add password_hash column to users table (migration)
         try:
             cursor.execute(
@@ -1315,8 +1330,8 @@ def init_db():
             "ON agents(chat_token) WHERE chat_token IS NOT NULL"
         )
 
-        # User-chosen run name. NULL means the run falls back to its position
-        # ("Run 3"), which is what every run read as before this column existed.
+        # User-chosen run name. NULL means the run falls back to its
+        # `run_number` ("Run 3").
         try:
             cursor.execute("ALTER TABLE agent_test_jobs ADD COLUMN name TEXT")
         except sqlite3.OperationalError:
@@ -1429,6 +1444,7 @@ def init_db():
         # move the form under an annotator who is mid-way through it.
         for _job_form_setting in (
             "comments_enabled INTEGER NOT NULL DEFAULT 1",
+            "show_rating_scores INTEGER NOT NULL DEFAULT 1",
             "reasoning_mode TEXT NOT NULL DEFAULT 'optional'",
         ):
             try:
@@ -1975,6 +1991,11 @@ def init_db():
             conn.commit()
             if filled:
                 logger.info(f"Backfilled cost on {filled} agent test job(s)")
+
+        if not _schema_migration_applied(cursor, RUN_NUMBER_BACKFILL_MIGRATION):
+            _backfill_run_numbers(cursor)
+            _mark_schema_migration_applied(cursor, RUN_NUMBER_BACKFILL_MIGRATION)
+            conn.commit()
 
         conn.commit()
 
@@ -3277,6 +3298,59 @@ def _backfill_agent_test_job_cost(cursor: sqlite3.Cursor) -> int:
     return filled
 
 
+RUN_NUMBER_BACKFILL_MIGRATION = "backfill_run_numbers_v1"
+
+
+def _backfill_run_numbers(cursor: sqlite3.Cursor) -> None:
+    """One-time migration: store the number each run displayed before numbers
+    were stored, which was its place by `created_at`. On a tie, simulation runs
+    counted the newer row first and agent test runs the older one."""
+    cursor.execute(
+        """
+        UPDATE simulation_jobs SET run_number = numbered.n
+        FROM (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY simulation_id ORDER BY created_at, id DESC
+            ) AS n
+            FROM simulation_jobs
+        ) AS numbered
+        WHERE numbered.id = simulation_jobs.id
+        """
+    )
+    cursor.execute(
+        """
+        UPDATE simulations SET last_run_number = (
+            SELECT COUNT(*) FROM simulation_jobs j WHERE j.simulation_id = simulations.uuid
+        )
+        """
+    )
+    cursor.execute(
+        """
+        UPDATE agent_test_jobs SET run_number = numbered.n
+        FROM (
+            SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY agent_id, type ORDER BY created_at, id
+            ) AS n
+            FROM agent_test_jobs
+        ) AS numbered
+        WHERE numbered.id = agent_test_jobs.id
+        """
+    )
+    cursor.execute(
+        """
+        UPDATE agents SET
+            last_run_number = (
+                SELECT COUNT(*) FROM agent_test_jobs j
+                WHERE j.agent_id = agents.uuid AND j.type = 'llm-unit-test'
+            ),
+            last_benchmark_number = (
+                SELECT COUNT(*) FROM agent_test_jobs j
+                WHERE j.agent_id = agents.uuid AND j.type = 'llm-benchmark'
+            )
+        """
+    )
+
+
 FORK_DEFAULT_EVALUATORS_MIGRATION = "fork_default_evaluators_per_org_v1"
 REPOINT_DEFAULT_LINKS_MIGRATION = "repoint_default_evaluator_links_to_forks_v1"
 REPOINT_DEFAULT_JOB_SNAPSHOTS_MIGRATION = "repoint_default_evaluator_job_snapshots_v1"
@@ -4352,9 +4426,19 @@ DEFAULT_MAX_CHAT_REPLIES_PER_DAY = env_int("DEFAULT_MAX_CHAT_REPLIES_PER_DAY", 2
 # The settings section for talking to an agent, on a workspace and on an agent's config.
 TALK_TO_AGENT_KEY = "talk_to_agent"
 
+# The settings section holding what new labelling jobs start with.
+LABELLING_JOBS_KEY = "labelling_jobs"
+
 ORG_SETTINGS_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "model_benchmarking": {"run_models_in_parallel": True},
     TALK_TO_AGENT_KEY: {"default_messages_per_day": DEFAULT_MAX_CHAT_REPLIES_PER_DAY},
+    # What a labelling job uses for each of these it was not given. The keys are
+    # `create_annotation_job` arguments, so a section can be passed straight in.
+    LABELLING_JOBS_KEY: {
+        "comments_enabled": True,
+        "show_rating_scores": True,
+        "reasoning_mode": "optional",
+    },
 }
 
 
@@ -5472,6 +5556,30 @@ def remove_evaluator_from_agent(agent_id: str, evaluator_id: str) -> bool:
         return deleted
 
 
+def bulk_remove_evaluators_from_agent(agent_id: str, evaluator_ids: List[str]) -> int:
+    """Soft delete multiple evaluator links from an agent. Returns the number of links removed."""
+    if not evaluator_ids:
+        return 0
+
+    placeholders = ",".join("?" for _ in evaluator_ids)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"UPDATE agent_evaluators SET deleted_at = CURRENT_TIMESTAMP "
+            f"WHERE agent_id = ? AND evaluator_id IN ({placeholders}) AND deleted_at IS NULL",
+            (agent_id, *evaluator_ids),
+        )
+        conn.commit()
+        deleted_count = cursor.rowcount
+
+        if deleted_count > 0:
+            logger.info(
+                f"Bulk soft deleted {deleted_count} evaluator links from agent {agent_id}"
+            )
+
+        return deleted_count
+
+
 def get_evaluators_for_agent(agent_id: str) -> List[Dict[str, Any]]:
     """Get all evaluators linked to an agent.
 
@@ -6436,22 +6544,28 @@ def update_evaluator(
         return cursor.rowcount > 0
 
 
-def delete_evaluator(evaluator_uuid: str) -> bool:
-    """Soft-delete an evaluator. Only the hidden seed templates (org_uuid IS NULL)
-    are protected; a per-org fork of a default (org_uuid set) is an ordinary
-    deletable row like any custom evaluator."""
+def delete_evaluators(evaluator_uuids: List[str]) -> int:
+    """Soft-delete evaluators in one transaction. Returns the number deleted.
+    Only the hidden seed templates (org_uuid IS NULL) are protected; a per-org
+    fork of a default (org_uuid set) is an ordinary deletable row like any
+    custom evaluator."""
+    placeholders = ",".join("?" for _ in evaluator_uuids)
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             UPDATE evaluators
                SET deleted_at = CURRENT_TIMESTAMP
-             WHERE uuid = ? AND deleted_at IS NULL AND org_uuid IS NOT NULL
+             WHERE uuid IN ({placeholders}) AND deleted_at IS NULL AND org_uuid IS NOT NULL
             """,
-            (evaluator_uuid,),
+            evaluator_uuids,
         )
         conn.commit()
-        return cursor.rowcount > 0
+        return cursor.rowcount
+
+
+def delete_evaluator(evaluator_uuid: str) -> bool:
+    return delete_evaluators([evaluator_uuid]) > 0
 
 
 def create_evaluator_version(
@@ -6666,6 +6780,19 @@ def soft_delete_evaluator_version(evaluator_uuid: str, version_uuid: str) -> str
         conn.commit()
         logger.info(f"Soft-deleted evaluator version {version_uuid} of {evaluator_uuid}")
         return "deleted"
+
+
+def update_evaluator_version_output_config(
+    version_uuid: str, output_config: Dict[str, Any]
+) -> None:
+    """Rewrite a version's rubric in place. Versions are otherwise immutable:
+    only call this with a change to how the rows are shown (order, color)."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE evaluator_versions SET output_config = ? WHERE uuid = ?",
+            (json.dumps(output_config), version_uuid),
+        )
+        conn.commit()
 
 
 def set_evaluator_live_version(evaluator_uuid: str, version_uuid: str) -> bool:
@@ -8035,10 +8162,19 @@ def create_agent_test_job(
         job_uuid = str(uuid.uuid4())
         details_json = json.dumps(details) if details is not None else None
         results_json = json.dumps(results) if results is not None else None
+        counter = (
+            "last_benchmark_number" if job_type == "llm-benchmark" else "last_run_number"
+        )
+        # The UPDATE takes the write lock, so two runs created together cannot
+        # read the same number.
         cursor.execute(
-            """
-            INSERT INTO agent_test_jobs (uuid, agent_id, type, status, details, results, cost)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            f"UPDATE agents SET {counter} = {counter} + 1 WHERE uuid = ?", (agent_id,)
+        )
+        cursor.execute(
+            f"""
+            INSERT INTO agent_test_jobs
+                (uuid, agent_id, type, status, details, results, cost, run_number)
+            VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT {counter} FROM agents WHERE uuid = ?))
             """,
             (
                 job_uuid,
@@ -8048,6 +8184,7 @@ def create_agent_test_job(
                 details_json,
                 results_json,
                 agent_test_job_cost(results),
+                agent_id,
             ),
         )
         conn.commit()
@@ -8109,7 +8246,7 @@ def get_all_agent_test_jobs(job_type: Optional[str] = None) -> List[Dict[str, An
 # read as `has_tool_call_test = NULL` (→ False), same legacy-empty behavior
 # already accepted for `evaluators_by_test_id`.
 _AGENT_TEST_JOB_SUMMARY_COLUMNS = """
-        atj.uuid, atj.type, atj.status, atj.agent_id, atj.name,
+        atj.uuid, atj.type, atj.status, atj.agent_id, atj.name, atj.run_number,
         atj.is_public, atj.share_token, atj.created_at, atj.updated_at, atj.id,
         json_extract(atj.results, '$.total_tests') AS total_tests,
         json_extract(atj.results, '$.passed') AS passed,
@@ -8167,6 +8304,7 @@ def _row_to_agent_test_job_summary(row: sqlite3.Row) -> Dict[str, Any]:
         "type": row["type"],
         "status": row["status"],
         "name": row.get("name"),
+        "run_number": row["run_number"],
         "agent_id": row.get("agent_id"),
         "agent_name": row.get("agent_name"),
         "is_public": row.get("is_public"),
@@ -8420,30 +8558,6 @@ def set_agent_test_job_name(job_uuid: str, name: Optional[str]) -> bool:
         return cursor.rowcount > 0
 
 
-def get_agent_test_job_position(job_uuid: str) -> int:
-    """How many of the agent's jobs of this job's type were created at or before
-    it, counting from 1 — the N a run without a stored name displays as ("Run N").
-
-    Ordered by `(created_at, id)`, the same order the run-list endpoints number
-    in, so a job resolves to the same number whether it is read on its own or in
-    a list. Returns 0 when the job is gone.
-    """
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT COUNT(*) FROM agent_test_jobs prior
-            JOIN agent_test_jobs me ON me.uuid = ?
-            WHERE prior.agent_id = me.agent_id
-              AND prior.type = me.type
-              AND (prior.created_at < me.created_at
-                   OR (prior.created_at = me.created_at AND prior.id <= me.id))
-            """,
-            (job_uuid,),
-        )
-        return cursor.fetchone()[0]
-
-
 def get_agent_test_job_by_share_token(
     share_token: str, job_type: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
@@ -8507,12 +8621,28 @@ def create_simulation_job(
         job_uuid = str(uuid.uuid4())
         details_json = json.dumps(details) if details is not None else None
         results_json = json.dumps(results) if results is not None else None
+        # The UPDATE takes the write lock, so two runs created together cannot
+        # read the same number.
+        cursor.execute(
+            "UPDATE simulations SET last_run_number = last_run_number + 1 WHERE uuid = ?",
+            (simulation_id,),
+        )
         cursor.execute(
             """
-            INSERT INTO simulation_jobs (uuid, simulation_id, type, status, details, results)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO simulation_jobs
+                (uuid, simulation_id, type, status, details, results, run_number)
+            VALUES (?, ?, ?, ?, ?, ?,
+                    (SELECT last_run_number FROM simulations WHERE uuid = ?))
             """,
-            (job_uuid, simulation_id, job_type, status, details_json, results_json),
+            (
+                job_uuid,
+                simulation_id,
+                job_type,
+                status,
+                details_json,
+                results_json,
+                simulation_id,
+            ),
         )
         conn.commit()
         logger.info(
@@ -8542,35 +8672,14 @@ def get_simulation_job(job_uuid: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_simulation_jobs_for_simulation(
-    simulation_id: str, job_type: Optional[str] = None
-) -> List[Dict[str, Any]]:
-    """Get all simulation jobs for a specific simulation, optionally filtered by type."""
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        if job_type:
-            cursor.execute(
-                "SELECT * FROM simulation_jobs WHERE simulation_id = ? AND type = ? ORDER BY created_at DESC",
-                (simulation_id, job_type),
-            )
-        else:
-            cursor.execute(
-                "SELECT * FROM simulation_jobs WHERE simulation_id = ? ORDER BY created_at DESC",
-                (simulation_id,),
-            )
-        rows = cursor.fetchall()
-        return [_parse_simulation_job_row(row) for row in rows]
-
-
 def get_simulation_jobs_summary(
     simulation_id: str, job_type: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """Slim run-list headers for a simulation's jobs. The run-list needs only
-    `uuid/status/type/created_at/updated_at`, so this never reads the heavy
-    `details` (config) nor `results` (full transcript + judge output) blobs.
-    Ordering matches `get_simulation_jobs_for_simulation`."""
+    `uuid/run_number/status/type/created_at/updated_at`, so this never reads the heavy
+    `details` (config) nor `results` (full transcript + judge output) blobs."""
     select = (
-        "SELECT uuid, status, type, created_at, updated_at, id "
+        "SELECT uuid, run_number, status, type, created_at, updated_at, id "
         "FROM simulation_jobs WHERE simulation_id = ?"
     )
     with get_db_connection() as conn:
@@ -9305,7 +9414,7 @@ def update_annotation_task(
         return cursor.rowcount > 0
 
 
-def delete_annotation_task(task_uuid: str) -> bool:
+def _soft_delete_annotation_task(cursor, task_uuid: str) -> bool:
     """Soft-delete an annotation task and cascade to its child rows that
     carry a `deleted_at` column: items, evaluator links, jobs, evaluator
     runs (via the items in this task), and the generic annotation-eval job
@@ -9318,49 +9427,64 @@ def delete_annotation_task(task_uuid: str) -> bool:
     `annotation_job_evaluators` have no `deleted_at` at all and rely on the
     same parent-job filter.
     """
+    cursor.execute(
+        "UPDATE annotation_tasks SET deleted_at = CURRENT_TIMESTAMP "
+        "WHERE uuid = ? AND deleted_at IS NULL",
+        (task_uuid,),
+    )
+    if cursor.rowcount == 0:
+        return False
+    for table in ("annotation_items", "annotation_task_evaluators", "annotation_jobs"):
+        cursor.execute(
+            f"UPDATE {table} SET deleted_at = CURRENT_TIMESTAMP "
+            "WHERE task_id = ? AND deleted_at IS NULL",
+            (task_uuid,),
+        )
+    cursor.execute(
+        """
+        UPDATE evaluator_runs SET deleted_at = CURRENT_TIMESTAMP
+         WHERE deleted_at IS NULL
+           AND item_id IN (SELECT uuid FROM annotation_items WHERE task_id = ?)
+        """,
+        (task_uuid,),
+    )
+    cursor.execute(
+        """
+        UPDATE jobs SET deleted_at = CURRENT_TIMESTAMP
+         WHERE deleted_at IS NULL
+           AND type = 'annotation-eval'
+           AND json_extract(details, '$.task_id') = ?
+        """,
+        (task_uuid,),
+    )
+    return True
+
+
+def delete_annotation_task(task_uuid: str) -> bool:
+    with get_db_connection() as conn:
+        deleted = _soft_delete_annotation_task(conn.cursor(), task_uuid)
+        conn.commit()
+        return deleted
+
+
+def bulk_delete_annotation_tasks(task_uuids: List[str], org_uuid: str) -> int:
+    """Soft-delete the tasks in `task_uuids` that belong to `org_uuid`, with the
+    same cascade as `delete_annotation_task`, in one transaction. IDs that are
+    unknown, already deleted or in another workspace are skipped."""
+    if not task_uuids:
+        return 0
     with get_db_connection() as conn:
         cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in task_uuids)
         cursor.execute(
-            "UPDATE annotation_tasks SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE uuid = ? AND deleted_at IS NULL",
-            (task_uuid,),
+            f"SELECT uuid FROM annotation_tasks WHERE uuid IN ({placeholders}) "
+            "AND org_uuid = ? AND deleted_at IS NULL",
+            (*task_uuids, org_uuid),
         )
-        if cursor.rowcount == 0:
-            return False
-        cursor.execute(
-            "UPDATE annotation_items SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            "UPDATE annotation_task_evaluators SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            "UPDATE annotation_jobs SET deleted_at = CURRENT_TIMESTAMP "
-            "WHERE task_id = ? AND deleted_at IS NULL",
-            (task_uuid,),
-        )
-        cursor.execute(
-            """
-            UPDATE evaluator_runs SET deleted_at = CURRENT_TIMESTAMP
-             WHERE deleted_at IS NULL
-               AND item_id IN (SELECT uuid FROM annotation_items WHERE task_id = ?)
-            """,
-            (task_uuid,),
-        )
-        cursor.execute(
-            """
-            UPDATE jobs SET deleted_at = CURRENT_TIMESTAMP
-             WHERE deleted_at IS NULL
-               AND type = 'annotation-eval'
-               AND json_extract(details, '$.task_id') = ?
-            """,
-            (task_uuid,),
-        )
+        owned = [row["uuid"] for row in cursor.fetchall()]
+        deleted = sum(_soft_delete_annotation_task(cursor, uuid) for uuid in owned)
         conn.commit()
-        return True
+        return deleted
 
 
 # ============ Annotation Task Evaluators ============
@@ -9785,6 +9909,23 @@ def delete_annotator(annotator_uuid: str) -> bool:
         return cursor.rowcount > 0
 
 
+def bulk_delete_annotators(annotator_uuids: List[str], org_uuid: str) -> int:
+    """Soft-delete the annotators in `annotator_uuids` that belong to `org_uuid`.
+    IDs that are unknown, already deleted or in another workspace are skipped."""
+    if not annotator_uuids:
+        return 0
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        placeholders = ",".join("?" for _ in annotator_uuids)
+        cursor.execute(
+            f"UPDATE annotators SET deleted_at = CURRENT_TIMESTAMP "
+            f"WHERE uuid IN ({placeholders}) AND org_uuid = ? AND deleted_at IS NULL",
+            (*annotator_uuids, org_uuid),
+        )
+        conn.commit()
+        return cursor.rowcount
+
+
 # ============ Annotation Items ============
 
 
@@ -9976,6 +10117,7 @@ def create_annotation_job(
     status: str = "pending",
     evaluator_ids: Optional[List[str]] = None,
     comments_enabled: bool = True,
+    show_rating_scores: bool = True,
     reasoning_mode: str = "optional",
     evaluator_reasoning_modes: Optional[Dict[str, str]] = None,
 ) -> str:
@@ -9994,8 +10136,8 @@ def create_annotation_job(
     id in `evaluator_ids` that isn't a live link on the task is silently
     dropped (callers validate up front for a clean error).
 
-    `comments_enabled` and `reasoning_mode` are the labelling form's own
-    settings and are likewise frozen per job. `evaluator_reasoning_modes` maps
+    `comments_enabled`, `show_rating_scores` and `reasoning_mode` are the
+    labelling form's own settings and are likewise frozen per job. `evaluator_reasoning_modes` maps
     an evaluator id to its own reasoning mode; an evaluator left out stores NULL
     and uses `reasoning_mode`."""
     if not item_uuids:
@@ -10030,9 +10172,9 @@ def create_annotation_job(
             """
             INSERT INTO annotation_jobs (
                 uuid, task_id, annotator_id, public_token, status,
-                comments_enabled, reasoning_mode
+                comments_enabled, show_rating_scores, reasoning_mode
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_uuid,
@@ -10041,6 +10183,7 @@ def create_annotation_job(
                 public_token,
                 status,
                 int(comments_enabled),
+                int(show_rating_scores),
                 reasoning_mode,
             ),
         )

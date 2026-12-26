@@ -560,3 +560,149 @@ def test_tool_call_default_fork_is_protected(client):
         == 200
     )
     assert client.delete(f"/evaluators/{other['uuid']}", headers=h).status_code == 200
+
+
+def _set_display(client, headers, ev_uuid, version_uuid, scale):
+    return client.put(
+        f"/evaluators/{ev_uuid}/versions/{version_uuid}/scale-display",
+        json={"scale": scale},
+        headers=headers,
+    )
+
+
+def test_scale_display_changes_order_and_colors_on_the_same_version(client):
+    headers = _signup(client)
+    _, ev_uuid, version_uuid = _create_rating_evaluator(client, headers)
+
+    resp = _set_display(
+        client, headers, ev_uuid, version_uuid, [{"value": 2, "color": "blue"}, {"value": 1}]
+    )
+    assert resp.status_code == 200, resp.text
+
+    versions = client.get(f"/evaluators/{ev_uuid}/versions", headers=headers).json()
+    assert [v["uuid"] for v in versions] == [version_uuid]
+    assert versions[0]["output_config"]["scale"] == [
+        {"value": 2, "name": "Good", "description": None, "color": "blue"},
+        {"value": 1, "name": "Bad", "description": None, "color": None},
+    ]
+
+    # Leaving the color out goes back to the default.
+    resp = _set_display(client, headers, ev_uuid, version_uuid, [{"value": 2}, {"value": 1}])
+    assert [r["color"] for r in resp.json()["output_config"]["scale"]] == [None, None]
+
+
+def test_scale_display_needs_every_row_exactly_once(client):
+    headers = _signup(client)
+    _, ev_uuid, version_uuid = _create_rating_evaluator(client, headers)
+    for values in ([], [1], [1, 1], [1, 2, 3]):
+        resp = _set_display(
+            client, headers, ev_uuid, version_uuid, [{"value": v} for v in values]
+        )
+        assert resp.status_code == 400, values
+
+
+def test_scale_display_on_a_binary_version_without_labels(client):
+    headers = _signup(client)
+    created = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "version": {"judge_model": "openai/gpt-4", "system_prompt": "Judge"},
+        },
+        headers=headers,
+    ).json()
+    resp = _set_display(
+        client,
+        headers,
+        created["uuid"],
+        created["version_uuid"],
+        [{"value": False, "color": "grey"}, {"value": True}],
+    )
+    assert resp.status_code == 200, resp.text
+    assert [(r["value"], r["name"], r["color"]) for r in resp.json()["output_config"]["scale"]] == [
+        (False, "Wrong", "grey"),
+        (True, "Correct", None),
+    ]
+
+
+def test_scale_display_unknown_version_and_other_workspace(client):
+    headers = _signup(client)
+    _, ev_uuid, version_uuid = _create_rating_evaluator(client, headers)
+    rows = [{"value": 1}, {"value": 2}]
+    assert _set_display(client, headers, ev_uuid, str(uuid.uuid4()), rows).status_code == 404
+    assert _set_display(client, _signup(client), ev_uuid, version_uuid, rows).status_code == 403
+
+
+def _bulk_delete(client, headers, ids):
+    return client.post(
+        "/evaluators/bulk-delete", json={"evaluator_ids": ids}, headers=headers
+    )
+
+
+def _exists(client, headers, ev_uuid):
+    return client.get(f"/evaluators/{ev_uuid}", headers=headers).status_code == 200
+
+
+def test_bulk_delete_removes_only_the_named_evaluators(client):
+    h = _signup(client)
+    a, b, kept = (_create_rating_evaluator(client, h)[1] for _ in range(3))
+
+    resp = _bulk_delete(client, h, [a, b, a])
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"deleted_count": 2, "message": "Deleted 2 evaluator(s)"}
+    assert [_exists(client, h, e) for e in (a, b, kept)] == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    "blocker,status,detail",
+    [
+        ("protected", 403, "This evaluator cannot be deleted"),
+        ("template", 403, "Default evaluators cannot be modified"),
+        ("other_workspace", 404, "Evaluator not found"),
+        ("unknown", 404, "Evaluator not found"),
+    ],
+)
+def test_bulk_delete_is_all_or_none(client, blocker, status, detail):
+    from db import TOOL_CALL_EVALUATOR_SLUG, get_evaluator_by_slug
+
+    h = _signup(client)
+    mine = _create_rating_evaluator(client, h)[1]
+    if blocker == "protected":
+        items = client.get("/evaluators", headers=h).json()["items"]
+        bad = next(e["uuid"] for e in items if e["is_protected"])
+    elif blocker == "template":
+        bad = get_evaluator_by_slug(TOOL_CALL_EVALUATOR_SLUG)["uuid"]
+    elif blocker == "other_workspace":
+        bad = _create_rating_evaluator(client, _signup(client))[1]
+    else:
+        bad = str(uuid.uuid4())
+
+    resp = _bulk_delete(client, h, [mine, bad])
+    assert resp.status_code == status, resp.text
+    assert resp.json()["detail"] == detail
+    assert _exists(client, h, mine)
+
+
+def test_bulk_delete_rejects_an_empty_list_and_needs_sign_in(client):
+    resp = _bulk_delete(client, _signup(client), [])
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "evaluator_ids must not be empty"
+    assert _bulk_delete(client, {}, [str(uuid.uuid4())]).status_code in (401, 403)
+
+
+def test_bulk_delete_relinks_tasks_only_after_a_tool_call_evaluator(client):
+    h = _signup(client)
+    plain = _create_rating_evaluator(client, h)[1]
+    tool_call = []
+    for _ in range(2):
+        body = _binary_create_body(f"tc-{uuid.uuid4().hex[:6]}")
+        body["evaluator_type"] = "tool-call"
+        created = client.post("/evaluators", json=body, headers=h)
+        assert created.status_code == 200, created.text
+        tool_call.append(created.json()["uuid"])
+
+    with patch("routers.evaluators.ensure_tool_call_evaluator_on_tasks") as relink:
+        assert _bulk_delete(client, h, [plain]).status_code == 200
+        relink.assert_not_called()
+        assert _bulk_delete(client, h, tool_call).status_code == 200
+        relink.assert_called_once()

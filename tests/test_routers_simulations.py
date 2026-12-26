@@ -708,3 +708,188 @@ def test_simulation_spawns_with_the_workspace_provider_env(sim_type, env):
     assert seen["env"] == env
     # calibrate reads .env from its cwd upward, so it must never run from src/.
     assert Path(seen["cwd"]).name == "output"
+
+
+def _bulk_runs(client, h, n, status="done", details=None):
+    sim = client.post(
+        "/simulations",
+        json={"name": f"sim-{uuid.uuid4().hex[:6]}"},
+        headers=h,
+    ).json()
+    return [
+        db.create_simulation_job(sim["uuid"], "text", status=status, details=details)
+        for _ in range(n)
+    ]
+
+
+def test_bulk_delete_simulation_runs_deletes_every_run(client):
+    h = _signup(client)["headers"]
+    runs = _bulk_runs(client, h, 2) + _bulk_runs(client, h, 1, status="failed")
+    with patch("routers.simulations.try_start_queued_simulation_job") as start:
+        resp = client.post(
+            "/simulations/runs/bulk-delete",
+            json={"run_uuids": runs + [runs[0]]},
+            headers=h,
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"deleted_count": 3}
+    assert all(db.get_simulation_job(r) is None for r in runs)
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("bad", ["unknown", "other_workspace"])
+def test_bulk_delete_simulation_runs_rejects_whole_batch(client, bad):
+    h = _signup(client)["headers"]
+    runs = _bulk_runs(client, h, 2)
+    bad_id = (
+        str(uuid.uuid4())
+        if bad == "unknown"
+        else _bulk_runs(client, _signup(client)["headers"], 1)[0]
+    )
+    resp = client.post(
+        "/simulations/runs/bulk-delete",
+        json={"run_uuids": runs + [bad_id]},
+        headers=h,
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["not_found"] == [bad_id]
+    assert resp.json()["detail"]["message"]
+    survivors = runs if bad == "unknown" else runs + [bad_id]
+    assert all(db.get_simulation_job(r) for r in survivors)
+
+
+def test_bulk_delete_simulation_runs_stops_running_runs_and_starts_next_once(client):
+    h = _signup(client)["headers"]
+    running = _bulk_runs(client, h, 2, status="in_progress", details={"pid": 4242})
+    calls = []
+    with patch(
+        "routers.simulations.kill_process_group",
+        side_effect=lambda pid, job: calls.append(("kill", pid, job)),
+    ), patch(
+        "routers.simulations.try_start_queued_simulation_job",
+        side_effect=lambda types: calls.append(
+            ("start", [db.get_simulation_job(r) for r in running])
+        ),
+    ):
+        resp = client.post(
+            "/simulations/runs/bulk-delete",
+            json={"run_uuids": running},
+            headers=h,
+        )
+    assert resp.json() == {"deleted_count": 2}
+    assert calls[:2] == [("kill", 4242, running[0]), ("kill", 4242, running[1])]
+    # The next queued run starts once, after every run is already gone.
+    assert calls[2:] == [("start", [None, None])]
+
+
+def test_bulk_delete_simulation_runs_rejects_empty_list(client):
+    h = _signup(client)["headers"]
+    resp = client.post("/simulations/runs/bulk-delete", json={"run_uuids": []}, headers=h)
+    assert resp.status_code == 422
+
+
+def test_delete_running_simulation_run_without_pid_starts_next(client):
+    h = _signup(client)["headers"]
+    [run] = _bulk_runs(client, h, 1, status="in_progress")
+    with patch("routers.simulations.kill_process_group") as kill, patch(
+        "routers.simulations.try_start_queued_simulation_job"
+    ) as start:
+        resp = client.delete(f"/simulations/run/{run}", headers=h)
+    assert resp.status_code == 200
+    kill.assert_not_called()
+    start.assert_called_once()
+
+
+def test_delete_simulation_run_gone_before_delete_is_404(client):
+    h = _signup(client)["headers"]
+    [run] = _bulk_runs(client, h, 1)
+    with patch("routers.simulations.delete_simulation_job", return_value=False):
+        assert client.delete(f"/simulations/run/{run}", headers=h).status_code == 404
+
+
+def _new_simulation(client, h):
+    return client.post(
+        "/simulations", json={"name": f"sim-{uuid.uuid4().hex[:6]}"}, headers=h
+    ).json()["uuid"]
+
+
+def _run_names(client, h, sim_uuid):
+    runs = client.get(f"/simulations/{sim_uuid}/runs", headers=h).json()["runs"]
+    return {r["uuid"]: r["name"] for r in runs}
+
+
+def test_deleting_one_run_keeps_the_other_names(client):
+    h = _signup(client)["headers"]
+    sim = _new_simulation(client, h)
+    a, b, c = [db.create_simulation_job(sim, "text", status="done") for _ in range(3)]
+    for i, job in enumerate((a, b, c)):
+        _set_job_timestamps(job, f"2024-01-01 00:00:0{i}", f"2024-01-01 00:00:0{i}")
+
+    assert client.delete(f"/simulations/run/{b}", headers=h).status_code == 200
+
+    assert _run_names(client, h, sim) == {a: "Run 1", c: "Run 3"}
+    assert client.get(f"/simulations/run/{c}", headers=h).json()["name"] == "Run 3"
+    token = uuid.uuid4().hex
+    db.update_simulation_job_visibility(c, True, token)
+    assert client.get(f"/public/simulation-run/{token}").json()["name"] == "Run 3"
+
+
+def test_bulk_deleting_runs_keeps_the_other_names(client):
+    h = _signup(client)["headers"]
+    sim = _new_simulation(client, h)
+    jobs = [db.create_simulation_job(sim, "text", status="done") for _ in range(4)]
+
+    resp = client.post(
+        "/simulations/runs/bulk-delete",
+        json={"run_uuids": [jobs[0], jobs[2]]},
+        headers=h,
+    )
+
+    assert resp.status_code == 200
+    assert _run_names(client, h, sim) == {jobs[1]: "Run 2", jobs[3]: "Run 4"}
+
+
+def test_deleted_newest_run_number_is_not_reused(client):
+    h = _signup(client)["headers"]
+    sim = _new_simulation(client, h)
+    first, newest = [db.create_simulation_job(sim, "text", status="done") for _ in range(2)]
+    db.delete_simulation_job(newest)
+    third = db.create_simulation_job(sim, "voice", status="done")
+    assert _run_names(client, h, sim) == {first: "Run 1", third: "Run 3"}
+
+    db.delete_simulation_job(first)
+    db.delete_simulation_job(third)
+    fourth = db.create_simulation_job(sim, "text", status="done")
+    assert _run_names(client, h, sim) == {fourth: "Run 4"}
+    # Numbering is separate for each simulation.
+    other = _new_simulation(client, h)
+    job = db.create_simulation_job(other, "text", status="done")
+    assert _run_names(client, h, other) == {job: "Run 1"}
+
+
+def test_aborted_run_keeps_its_name(client):
+    h = _signup(client)["headers"]
+    sim = _new_simulation(client, h)
+    first = db.create_simulation_job(sim, "text", status="done")
+    running = db.create_simulation_job(sim, "text", status="in_progress")
+    db.delete_simulation_job(first)
+    with patch("routers.simulations.try_start_queued_simulation_job"):
+        resp = client.post(f"/simulations/run/{running}/abort", headers=h)
+    assert resp.json()["name"] == "Run 2"
+
+
+def test_runs_created_at_the_same_moment_get_different_names(client):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    h = _signup(client)["headers"]
+    sim = _new_simulation(client, h)
+    barrier = Barrier(8)
+
+    def create(_):
+        barrier.wait()
+        return db.create_simulation_job(sim, "text", status="done")
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(create, range(8)))
+    assert sorted(_run_names(client, h, sim).values()) == [f"Run {n}" for n in range(1, 9)]
