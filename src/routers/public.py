@@ -1091,6 +1091,8 @@ class PublicAnnotationEntry(BaseModel):
             return self
         if self.evaluator_id is not None:
             raise ValueError("`cannot_rate` goes on the row-level entry, with no `evaluator_id`")
+        if self.value.value is not None:
+            raise ValueError("`cannot_rate` cannot be sent with a `value`")
         if not (self.value.cannot_rate_reason or "").strip():
             raise ValueError("`cannot_rate_reason` is required when `cannot_rate` is true")
         return self

@@ -10433,7 +10433,10 @@ def get_annotation_job_by_view_token(
 # judgements on it: every one in the same job, and in their other jobs every one
 # saved before the mark. The rows stay stored so removing the mark brings them
 # back, which is why each reader of judgements has to apply this.
-_JUDGEMENT_COUNTS = """(a.evaluator_id IS NULL OR NOT EXISTS (
+# A row-level entry holding only a comment or a mark is not a judgement.
+_JUDGEMENT_COUNTS = """((
+    a.evaluator_id IS NULL AND json_extract(a.value, '$.value') IS NULL
+) OR NOT EXISTS (
     SELECT 1
       FROM annotations m
       JOIN annotation_jobs mj ON mj.uuid = m.job_id
