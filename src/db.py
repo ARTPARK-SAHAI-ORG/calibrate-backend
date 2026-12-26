@@ -1946,6 +1946,8 @@ def init_db():
             "ON evaluator_runs(job_id, deleted_at)",
             "CREATE INDEX IF NOT EXISTS idx_evaluator_runs_item "
             "ON evaluator_runs(item_id, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_annotations_item "
+            "ON annotations(item_id, deleted_at)",
             "CREATE INDEX IF NOT EXISTS idx_dataset_items_dataset "
             "ON dataset_items(dataset_id, deleted_at)",
             # Queue poller: WHERE status = ? [AND type IN (...)] ORDER BY created_at.
@@ -10325,8 +10327,8 @@ def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
 
     Progress is reported as `completed_item_count / item_count`, where an item
     is "completed" when every evaluator linked to the task has a non-null
-    annotation on it for this job. Row-level overall annotations
-    (`evaluator_id IS NULL`) are not required.
+    annotation on it for this job, or when the annotator marked it as one they
+    cannot rate. Other row-level annotations (`evaluator_id IS NULL`) do not count.
     """
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -10357,6 +10359,13 @@ def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
                         SELECT COUNT(*) FROM annotation_job_evaluators je
                          WHERE je.job_id = j.uuid
                     )
+                    UNION
+                    SELECT a.item_id
+                      FROM annotations a
+                     WHERE a.job_id = j.uuid
+                       AND a.evaluator_id IS NULL
+                       AND a.deleted_at IS NULL
+                       AND json_extract(a.value, '$.cannot_rate') = 1
                 )) AS completed_item_count
               FROM annotation_jobs j
               JOIN annotators an ON an.uuid = j.annotator_id
@@ -10417,6 +10426,25 @@ def get_annotation_job_by_view_token(
         )
         row = cursor.fetchone()
         return _parse_annotation_job_row(row) if row else None
+
+
+# True for a stored judgement that still counts (`a` annotations, `j` its job).
+# An annotator who marks an item as one they cannot rate withdraws their
+# judgements on it: every one in the same job, and in their other jobs every one
+# saved before the mark. The rows stay stored so removing the mark brings them
+# back, which is why each reader of judgements has to apply this.
+_JUDGEMENT_COUNTS = """(a.evaluator_id IS NULL OR NOT EXISTS (
+    SELECT 1
+      FROM annotations m
+      JOIN annotation_jobs mj ON mj.uuid = m.job_id
+     WHERE m.item_id = a.item_id
+       AND m.evaluator_id IS NULL
+       AND m.deleted_at IS NULL
+       AND json_extract(m.value, '$.cannot_rate') = 1
+       AND mj.annotator_id = j.annotator_id
+       AND mj.deleted_at IS NULL
+       AND (m.job_id = a.job_id OR m.updated_at >= a.updated_at)
+))"""
 
 
 def get_annotations_for_job(job_id: str) -> List[Dict[str, Any]]:
@@ -10506,6 +10534,13 @@ def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
                         SELECT COUNT(*) FROM annotation_job_evaluators je
                          WHERE je.job_id = j.uuid
                     )
+                    UNION
+                    SELECT a.item_id
+                      FROM annotations a
+                     WHERE a.job_id = j.uuid
+                       AND a.evaluator_id IS NULL
+                       AND a.deleted_at IS NULL
+                       AND json_extract(a.value, '$.cannot_rate') = 1
                 )) AS completed_item_count
               FROM annotation_jobs j
               JOIN annotation_tasks t ON t.uuid = j.task_id
@@ -10723,7 +10758,7 @@ def get_annotations_for_annotator_overlap_slots(
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT a.*, j.annotator_id AS annotator_id, j.task_id AS task_id
               FROM annotations a
               JOIN annotation_jobs j ON j.uuid = a.job_id
@@ -10735,6 +10770,7 @@ def get_annotations_for_annotator_overlap_slots(
                AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL)
                AND a.deleted_at IS NULL
                AND ai.deleted_at IS NULL
+               AND {_JUDGEMENT_COUNTS}
                AND (a.item_id, COALESCE(a.evaluator_id, '')) IN (
                    SELECT a2.item_id, COALESCE(a2.evaluator_id, '')
                      FROM annotations a2
@@ -10962,13 +10998,14 @@ def get_annotations_for_item(item_id: str) -> List[Dict[str, Any]]:
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT a.*, j.annotator_id AS annotator_id, j.task_id AS task_id
               FROM annotations a
               JOIN annotation_jobs j ON j.uuid = a.job_id
              WHERE a.item_id = ?
                AND a.deleted_at IS NULL
                AND j.deleted_at IS NULL
+               AND {_JUDGEMENT_COUNTS}
                AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL)
              ORDER BY a.created_at ASC
             """,
@@ -11006,6 +11043,7 @@ def get_annotations_for_slots(
         " WHERE j.task_id = ? "
         "   AND a.deleted_at IS NULL "
         "   AND j.deleted_at IS NULL "
+        f"  AND {_JUDGEMENT_COUNTS} "
         "   AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL) "
         f"  AND a.item_id IN ({item_placeholders}) "
         f"  AND a.evaluator_id IN ({evaluator_placeholders}) "
@@ -11046,6 +11084,7 @@ def get_annotations_for_task(
         " WHERE j.task_id = ? "
         "   AND a.deleted_at IS NULL "
         "   AND j.deleted_at IS NULL "
+        f"  AND {_JUDGEMENT_COUNTS} "
         "   AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL) "
     )
     if not include_deleted_items:
@@ -11080,6 +11119,7 @@ def get_annotations_for_org(
         " WHERE t.org_uuid = ? "
         "   AND t.deleted_at IS NULL "
         "   AND j.deleted_at IS NULL "
+        f"  AND {_JUDGEMENT_COUNTS} "
         "   AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL) "
         "   AND a.deleted_at IS NULL "
         "   AND ai.deleted_at IS NULL "
@@ -11120,6 +11160,7 @@ def get_annotations_for_tasks(task_ids: List[str]) -> List[Dict[str, Any]]:
                AND j.deleted_at IS NULL
                AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL)
                AND ai.deleted_at IS NULL
+               AND {_JUDGEMENT_COUNTS}
              ORDER BY a.updated_at ASC
             """,
             tuple(task_ids),
