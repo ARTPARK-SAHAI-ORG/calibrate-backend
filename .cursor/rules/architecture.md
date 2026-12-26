@@ -783,7 +783,7 @@ Agent test jobs (`llm-unit-test`) run a single `calibrate llm` command. The back
   `calibrate llm -c config.json -o output --skip-verify` (**no `-m`, no `-p`** — the agent owns the model decision; the backend stores a placeholder `model = "agent-connection"` for internal logging only).
   Files land **directly at the top level** of `<output_dir>`: `{results.json, metrics.json, results.log, logs}`. **No `leaderboard/` is generated** in this mode (only one set of results, so no comparison row).
 
-Both modes are read by the same code path — `_read_agent_test_results_json()` / `_read_agent_test_metrics_json()` use `os.walk` to find the first `results.json` / `metrics.json` anywhere under `output_dir`, so Mode A's subfolder and Mode C's top-level files are both handled without branching.
+Both modes are read by the same code path — `_read_agent_test_json(dir, filename)` uses `os.walk` to find the first `results.json` / `metrics.json` anywhere under `output_dir`, so Mode A's subfolder and Mode C's top-level files are both handled without branching.
 
 - **Polling interval**: Every 2 seconds while the subprocess is running
 - **During execution**: The backend reads `results.json` and updates the database incrementally

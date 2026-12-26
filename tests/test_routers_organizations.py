@@ -131,7 +131,10 @@ def test_a_new_workspace_reads_every_setting_at_its_default(client):
         "/organizations", json={"name": "Parallel"}, headers=auth["headers"]
     ).json()
     defaults = {
-        "model_benchmarking": {"run_models_in_parallel": True},
+        "model_benchmarking": {
+            "run_models_in_parallel": True,
+            "show_likely_ranges": False,
+        },
         "talk_to_agent": {"default_messages_per_day": 200},
         "labelling_jobs": {
             "comments_enabled": True,
@@ -145,6 +148,23 @@ def test_a_new_workspace_reads_every_setting_at_its_default(client):
     assert all(o["settings"] == defaults for o in listed)
 
 
+def test_showing_likely_ranges_is_remembered_beside_the_other_setting(client):
+    auth = _signup(client)
+    h = auth["headers"]
+    org = client.post("/organizations", json={"name": "Ranges"}, headers=h).json()
+
+    resp = client.patch(
+        f"/organizations/{org['uuid']}",
+        json={"settings": {"model_benchmarking": {"show_likely_ranges": True}}},
+        headers=h,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["settings"]["model_benchmarking"] == {
+        "run_models_in_parallel": True,
+        "show_likely_ranges": True,
+    }
+
+
 def test_the_chat_limit_setting_saves_without_touching_the_other_one(client):
     auth = _signup(client)
     h = auth["headers"]
@@ -156,7 +176,7 @@ def test_the_chat_limit_setting_saves_without_touching_the_other_one(client):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["settings"] == {
-        "model_benchmarking": {"run_models_in_parallel": True},
+        "model_benchmarking": {"run_models_in_parallel": True, "show_likely_ranges": False},
         "talk_to_agent": {"default_messages_per_day": 40},
         "labelling_jobs": {
             "comments_enabled": True,
@@ -278,11 +298,14 @@ def test_update_workspace_with_nothing_to_change_is_rejected(client):
     [
         {"model_benchmarking": {"run_models_in_paralel": False}},
         {"model_bencmarking": {"run_models_in_parallel": False}},
+        {"model_benchmarking": {"run_models_in_parallel": None}},
+        {"model_benchmarking": {"show_likely_ranges": None}},
     ],
-    ids=["unknown key", "unknown section"],
+    ids=["unknown key", "unknown section", "null parallel", "null ranges"],
 )
 def test_a_setting_we_do_not_have_is_refused(client, settings):
-    """A misspelt setting is rejected rather than stored where nothing reads it."""
+    """A misspelt setting, or one set to null, is rejected rather than stored
+    where nothing reads it or where every later read of the workspace fails."""
     auth = _signup(client)
     h = auth["headers"]
     org = client.post("/organizations", json={"name": "Strict"}, headers=h).json()
@@ -294,7 +317,10 @@ def test_a_setting_we_do_not_have_is_refused(client, settings):
 
     saved = client.get("/organizations", headers=h).json()
     unchanged = next(o for o in saved if o["uuid"] == org["uuid"])
-    assert unchanged["settings"]["model_benchmarking"]["run_models_in_parallel"] is True
+    assert unchanged["settings"]["model_benchmarking"] == {
+        "run_models_in_parallel": True,
+        "show_likely_ranges": False,
+    }
 
 
 def test_non_member_cannot_change_the_settings(client):
