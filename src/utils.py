@@ -1030,7 +1030,7 @@ def presign_audio_path(
 ANNOTATION_AUDIO_URL_EXPIRY_SECONDS = 12 * 3600
 
 
-def _messages_with_file(payload: Any) -> List[Dict[str, Any]]:
+def messages_with_file(payload: Any) -> List[Dict[str, Any]]:
     """Every message of an annotation item that carries a `file`."""
     if not isinstance(payload, dict):
         return []
@@ -1057,7 +1057,7 @@ def claim_item_files(payload: Dict[str, Any], org_uuid: str) -> None:
 
     Reads sign whatever key is stored, so a key outside the workspace's folder
     would hand out another workspace's file. Raises ValueError on one."""
-    for message in _messages_with_file(payload):
+    for message in messages_with_file(payload):
         path = message["file"]["path"]
         if not path.startswith(item_file_prefix(org_uuid)) or ".." in path:
             raise ValueError(path)
@@ -1067,7 +1067,7 @@ def claim_item_files(payload: Dict[str, Any], org_uuid: str) -> None:
 def sign_item_files(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Add a fresh `url` beside the stored `path` of every file, in place."""
     for item in items:
-        for message in _messages_with_file(item.get("payload")):
+        for message in messages_with_file(item.get("payload")):
             path = message["file"].get("path")
             # Older items may hold an unrelated `file` a client put on a message.
             if str(path).startswith(ITEM_FILES_FOLDER):
@@ -1084,7 +1084,7 @@ def why_evaluators_cannot_run(item: Dict[str, Any]) -> Optional[str]:
     `content` holds the transcript."""
     kinds = {
         message["file"].get("type")
-        for message in _messages_with_file(item.get("payload"))
+        for message in messages_with_file(item.get("payload"))
         if message["file"].get("type") != "audio"
         or not (message.get("content") or "").strip()
     }

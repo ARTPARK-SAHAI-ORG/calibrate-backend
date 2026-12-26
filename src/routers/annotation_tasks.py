@@ -4,6 +4,8 @@ from fastapi import APIRouter, File, HTTPException, Depends, Path, Query, Upload
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing import Literal
 
+import base64
+import binascii
 import json
 import logging
 import mimetypes
@@ -99,6 +101,7 @@ from utils import (
     can_start_job,
     compute_share_token_toggle,
     claim_item_files,
+    messages_with_file,
     get_s3_client,
     get_s3_output_config,
     item_file_prefix,
@@ -182,6 +185,7 @@ def _check_item_payloads(
             status_code=400,
             detail=f"{task_type} items do not take {_field_list(extra_keys)}. Found on: {', '.join(extra_on)}",
         )
+    _store_sent_files(payloads, org_uuid)
     for p in payloads:
         try:
             claim_item_files(p, org_uuid)
@@ -190,6 +194,43 @@ def _check_item_payloads(
                 status_code=400,
                 detail=f"`{e}` is not a file uploaded to this workspace. Found on: {p['name']}",
             )
+
+
+def _store_sent_files(payloads: List[Dict[str, Any]], org_uuid: str) -> None:
+    """Store each file sent as `data`, and put its `type` and `path` in its place.
+
+    Every file is read before any is stored, so a bad one stores nothing."""
+    sent = []
+    for p in payloads:
+        for message in messages_with_file(p):
+            data = message["file"].get("data")
+            if data is None:
+                continue
+            try:
+                body = base64.b64decode(data.partition(",")[2], validate=True)
+            except binascii.Error:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"A file's `data` is not valid base64. Found on: {p['name']}",
+                )
+            if not body or len(body) > MAX_ITEM_FILE_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"A file must hold 1 byte to 25 MB. Found on: {p['name']}",
+                )
+            sent.append((message, body))
+    for message, body in sent:
+        kind, ext = _file_data_type(message["file"]["data"])
+        message["file"] = {"type": kind, "path": _store_item_file(body, ext, org_uuid)}
+
+
+def _store_item_file(data: bytes, extension: str, org_uuid: str) -> str:
+    path = f"{item_file_prefix(org_uuid)}{uuid.uuid4()}{extension}"
+    with tempfile.NamedTemporaryFile(suffix=extension) as temp:
+        temp.write(data)
+        temp.flush()
+        upload_file_to_s3(get_s3_client(), temp.name, get_s3_output_config(), path)
+    return path
 
 
 # Representative payloads, one per task type, surfaced as request examples in the docs.
@@ -234,6 +275,17 @@ _ITEM_PAYLOAD_EXAMPLES = [
                 "Nurse (Translated)": "उसे तरल पदार्थ देते रहें। अगर बुखार 104 से ऊपर जाए या दौरा पड़े, तो तुरंत अस्पताल ले जाएं।",
             },
         },
+    },
+    {
+        "name": "photo-001",
+        "transcript": [
+            {
+                "role": "user",
+                "content": "She has had this since yesterday",
+                "file": {"data": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ..."},
+            },
+            {"role": "assistant", "content": "Please take her to a doctor today."},
+        ],
     },
     {
         "name": "pair-001",
@@ -1032,17 +1084,98 @@ def _require_text_with_versions(content: Optional[str], versions: Optional[Dict[
         raise ValueError("`versions` needs text in `content` beside it")
 
 
+# The types browsers draw or play. SVG is left out because it can hold a script.
+_FILE_EXTENSIONS = {
+    "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+    "video": {".mp4", ".webm", ".mov"},
+    "audio": {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".weba"},
+}
+# Python does not know these on every system, and a file stored with no type
+# is downloaded by the browser instead of shown.
+for _ext, _mime in (
+    (".webp", "image/webp"),
+    (".m4a", "audio/mp4"),
+    (".ogg", "audio/ogg"),
+    (".oga", "audio/ogg"),
+    (".opus", "audio/ogg"),
+    (".weba", "audio/webm"),
+):
+    mimetypes.add_type(_mime, _ext)
+MAX_ITEM_FILE_BYTES = 25 * 1024 * 1024
+# Each kind of file a message takes, by the type a `data:` address names, with
+# the file ending it is stored under. Several names are in use for WAV, M4A,
+# AAC and JPEG. The Python library sends the first name of each.
+_FILE_TYPES = {
+    "image/jpeg": ("image", ".jpg"),
+    "image/jpg": ("image", ".jpg"),
+    "image/png": ("image", ".png"),
+    "image/webp": ("image", ".webp"),
+    "image/gif": ("image", ".gif"),
+    "video/mp4": ("video", ".mp4"),
+    "video/webm": ("video", ".webm"),
+    "video/quicktime": ("video", ".mov"),
+    "audio/mpeg": ("audio", ".mp3"),
+    "audio/mp4": ("audio", ".m4a"),
+    "audio/x-m4a": ("audio", ".m4a"),
+    "audio/m4a": ("audio", ".m4a"),
+    "audio/aac": ("audio", ".aac"),
+    "audio/x-aac": ("audio", ".aac"),
+    "audio/wav": ("audio", ".wav"),
+    "audio/x-wav": ("audio", ".wav"),
+    "audio/wave": ("audio", ".wav"),
+    "audio/ogg": ("audio", ".ogg"),
+    "audio/webm": ("audio", ".weba"),
+}
+
+
+def _file_data_type(data: str) -> Tuple[str, str]:
+    """The kind and file ending of a file sent as a `data:` address. Raises ValueError."""
+    header, comma, body = data.partition(",")
+    mime = header[5:].split(";")[0].strip().lower()
+    if not (header.startswith("data:") and header.endswith(";base64") and comma):
+        raise ValueError("`data` must look like `data:image/jpeg;base64,` followed by the file in base64")
+    if mime not in _FILE_TYPES:
+        raise ValueError(f"`data` cannot hold `{mime}`. Send one of: {', '.join(sorted(_FILE_TYPES))}")
+    # Every 4 base64 characters hold 3 bytes.
+    if len(body) * 3 // 4 > MAX_ITEM_FILE_BYTES + 2:
+        raise ValueError("A file must be at most 25 MB")
+    return _FILE_TYPES[mime]
+
+
 class ItemFile(BaseModel):
     """An image, video or voice note shown inside a message"""
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["image", "video", "audio"] = Field(description="Kind of file")
-    path: str = Field(description="Where the file is stored, as returned when it was uploaded")
+    data: Optional[str] = Field(
+        None,
+        description="The file itself, as a data URL: `data:image/jpeg;base64,` followed by the file in base64. "
+        "Calibrate stores it and reads back `type` and `path` in its place. At most 25 MB, as JPG, PNG, WebP, GIF, "
+        "MP4, WebM, MOV, MP3, M4A, AAC, WAV, OGG or OPUS. With the Python library, `item_file(\"rash.jpg\")` from "
+        "`calibrate.item_files` builds this from a file on your computer. Send `data`, or `path` and `type` from an earlier read",
+        examples=["data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ..."],
+    )
+    type: Optional[Literal["image", "video", "audio"]] = Field(
+        None, description="Kind of file. Worked out from `data` when you send that"
+    )
+    path: Optional[str] = Field(None, description="Where the file is stored, as returned on read")
     url: Optional[str] = Field(
         None,
         description="Temporary address to open the file at. Set on every read and ignored when sent",
     )
+
+    @model_validator(mode="after")
+    def _data_or_path(self):
+        if self.data is not None:
+            if self.path is not None:
+                raise ValueError("Send `data` or `path`, not both")
+            kind, _ = _file_data_type(self.data)
+            if self.type not in (None, kind):
+                raise ValueError(f"`type` is `{self.type}` but `data` holds a {kind} file")
+            self.type = kind
+        elif self.path is None or self.type is None:
+            raise ValueError("A file needs `data`, or `path` and `type`")
+        return self
 
 
 _FILE_DESCRIPTION = (
@@ -1189,24 +1322,6 @@ class BulkItemsRequest(BaseModel):
         return self
 
 
-# The types browsers draw or play. SVG is left out because it can hold a script.
-_FILE_EXTENSIONS = {
-    "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
-    "video": {".mp4", ".webm", ".mov"},
-    "audio": {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".weba"},
-}
-# Python does not know these on every system, and a file stored with no type
-# is downloaded by the browser instead of shown.
-for _ext, _mime in (
-    (".webp", "image/webp"),
-    (".m4a", "audio/mp4"),
-    (".ogg", "audio/ogg"),
-    (".oga", "audio/ogg"),
-    (".opus", "audio/ogg"),
-    (".weba", "audio/webm"),
-):
-    mimetypes.add_type(_mime, _ext)
-MAX_ITEM_FILE_BYTES = 25 * 1024 * 1024
 
 
 @router.post(
@@ -1241,12 +1356,7 @@ def upload_item_file(
     if len(data) > MAX_ITEM_FILE_BYTES:
         raise HTTPException(status_code=413, detail="The file must be at most 25 MB")
 
-    path = f"{item_file_prefix(ctx.org_uuid)}{uuid.uuid4()}{extension}"
-    with tempfile.NamedTemporaryFile(suffix=extension) as temp:
-        temp.write(data)
-        temp.flush()
-        upload_file_to_s3(get_s3_client(), temp.name, get_s3_output_config(), path)
-    return ItemFile(type=kind, path=path)
+    return ItemFile(type=kind, path=_store_item_file(data, extension, ctx.org_uuid))
 
 
 @router.get("/{task_uuid}/items", summary="List task items")

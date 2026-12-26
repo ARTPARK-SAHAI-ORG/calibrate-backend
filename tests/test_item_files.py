@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 import uuid
 from unittest.mock import patch
@@ -292,3 +293,103 @@ def test_run_finishes_when_no_item_can_be_judged(client, account):
     cli.assert_not_called()
     assert run["status"] == "completed"
     assert [r["value"] for r in run["runs"]] == [{"skipped": True, "reasoning": REASON + "images"}]
+
+
+def _data(mime="image/jpeg", body=b"bytes"):
+    return f"data:{mime};base64,{base64.b64encode(body).decode()}"
+
+
+def _send(client, h, task, *files):
+    """Send one item per file, with the file on its user message, while storage is faked."""
+    items = [{"payload": _payload(f, f"item-{i}")} for i, f in enumerate(files)]
+    stored = {}
+    with patch(
+        "routers.annotation_tasks.upload_file_to_s3",
+        side_effect=lambda _c, local, _b, key: stored.__setitem__(key, open(local, "rb").read()),
+    ):
+        response = client.post(f"/annotation-tasks/{task}/items", json={"items": items}, headers=h)
+    return response, stored
+
+
+# What the Python library's `item_file` sends, one per file ending it takes.
+SDK_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm", "video/quicktime",
+             "audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "audio/ogg", "audio/webm"]
+
+
+@pytest.mark.parametrize("mime", SDK_TYPES)
+def test_every_type_the_python_library_sends_is_taken(mime):
+    from routers.annotation_tasks import ItemFile, _FILE_EXTENSIONS
+
+    file = ItemFile(data=_data(mime))
+    assert file.type == mime.split("/")[0]
+    # The ending it is stored under is one the upload step takes too.
+    assert any(file_ending(mime) in exts for exts in _FILE_EXTENSIONS.values())
+
+
+def file_ending(mime):
+    from routers.annotation_tasks import _FILE_TYPES
+
+    return _FILE_TYPES[mime][1]
+
+
+@pytest.mark.parametrize(
+    "mime, kind, ending",
+    [("image/png", "image", ".png"), ("video/quicktime", "video", ".mov"),
+     ("audio/mpeg", "audio", ".mp3"), ("audio/x-wav", "audio", ".wav"), ("audio/ogg;codecs=opus", "audio", ".ogg"), ("audio/aac", "audio", ".aac")],
+)
+def test_a_file_sent_as_data_is_stored_and_kept_by_path(client, account, mime, kind, ending):
+    task, _ = _task(client, account)
+    response, stored = _send(client, account, task, {"data": _data(mime, b"\x00file")})
+    assert response.status_code == 200, response.text
+
+    from db import get_annotation_item
+
+    payload = get_annotation_item(response.json()["item_ids"][0])["payload"]
+    file = payload["chat_history"][0]["file"]
+    assert set(file) == {"type", "path"} and file["type"] == kind
+    assert file["path"].startswith(item_file_prefix_of(client, account)) and ending in file["path"]
+    # The reply carries its own copy of the same file.
+    reply = payload["agent_response"]["file"]["path"]
+    assert stored == {file["path"]: b"\x00file", reply: b"\x00file"} and reply != file["path"]
+
+
+def item_file_prefix_of(client, h):
+    from utils import item_file_prefix
+
+    return item_file_prefix(client.get("/organizations", headers=h).json()[0]["uuid"])
+
+
+@pytest.mark.parametrize(
+    "file, words",
+    [
+        ({"data": "image/jpeg;base64,eA=="}, "data:image/jpeg;base64,"),
+        ({"data": "data:image/jpeg,eA=="}, "data:image/jpeg;base64,"),
+        ({"data": _data("image/svg+xml")}, "cannot hold `image/svg+xml`"),
+        ({"data": _data("application/pdf")}, "cannot hold `application/pdf`"),
+        ({"data": _data(), "path": "annotation-files/o/a.jpg"}, "not both"),
+        ({"data": _data(), "type": "video"}, "holds a image file"),
+        ({"path": "annotation-files/o/a.jpg"}, "`path` and `type`"),
+        ({"type": "image"}, "`path` and `type`"),
+    ],
+)
+def test_a_file_that_cannot_be_read_is_refused(client, account, file, words):
+    task, _ = _task(client, account)
+    response, stored = _send(client, account, task, file)
+    assert response.status_code == 422 and words in response.text, response.text
+    assert stored == {}
+
+
+def test_a_large_file_is_refused_before_it_is_read(client, account):
+    task, _ = _task(client, account)
+    with patch("routers.annotation_tasks.MAX_ITEM_FILE_BYTES", 3):
+        response, stored = _send(client, account, task, {"data": _data(body=b"12345678")})
+    assert response.status_code == 422 and "25 MB" in response.text
+    assert stored == {}
+
+
+@pytest.mark.parametrize("bad", ["data:image/png;base64,not base64!", "data:image/png;base64,"])
+def test_one_bad_file_stores_none_of_the_others(client, account, bad):
+    task, _ = _task(client, account)
+    response, stored = _send(client, account, task, {"data": _data()}, {"data": bad})
+    assert response.status_code == 400 and "item-1" in response.json()["detail"], response.text
+    assert stored == {}
