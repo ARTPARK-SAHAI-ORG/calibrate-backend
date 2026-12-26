@@ -1,21 +1,25 @@
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Set, Tuple, Union
 from fastapi import APIRouter, HTTPException, Depends, Path, Query
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing import Literal
 
+import json
 import logging
 import secrets
 
 logger = logging.getLogger(__name__)
 
 from db import (
+    LABELLING_JOBS_KEY,
+    get_organization,
     create_annotation_task,
     ensure_name_unique,
     get_annotation_task,
     get_all_annotation_tasks,
     update_annotation_task,
     delete_annotation_task,
+    bulk_delete_annotation_tasks,
     add_evaluator_to_annotation_task,
     remove_evaluator_from_annotation_task,
     reorder_evaluators_for_annotation_task,
@@ -23,7 +27,7 @@ from db import (
     get_evaluators_for_annotation_task,
     get_evaluators_for_annotation_tasks,
     get_evaluators_for_job,
-    get_tool_call_evaluator_for_org,
+    ensure_tool_call_evaluator_on_tasks,
     get_evaluator,
     get_evaluator_version,
     get_annotations_for_task,
@@ -64,6 +68,7 @@ from db import (
     clear_evaluator_runs_for_job,
     create_evaluator_runs,
     get_evaluator_versions,
+    get_evaluator_versions_by_uuids,
 )
 from annotation_eval_runner import (
     ANNOTATION_EVAL_JOB_TYPE,
@@ -73,14 +78,16 @@ from annotation_eval_runner import (
     DatasetBuildError,
     _resolve_evaluator_dicts,
     build_dataset_for_task_type,
-    is_tool_call_row,
     required_evaluator_ids_for_item,
     start_annotation_eval_job,
-    TOOL_CALL_EVALUATOR_TYPE,
 )
 from annotation_metrics import KappaFields
 from utils import (
+    ReasoningMode,
     utc_now,
+    evaluators_fitting_row,
+    is_tool_call_evaluator,
+    is_tool_call_row,
     job_slot,
     TaskStatus,
     AnnotationTaskTypeLiteral,
@@ -97,7 +104,13 @@ from utils import (
 AnnotationEvalStatus = Literal["queued", "in_progress", "completed", "failed"]
 
 _EXAMPLE_ID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-ReasoningMode = Literal["optional", "required", "hidden"]
+
+
+def _labelling_job_defaults(org_uuid: str) -> Dict[str, Any]:
+    """What this workspace's new labelling jobs use for each setting not given,
+    as `create_annotation_job` arguments."""
+    return dict(get_organization(org_uuid)["settings"][LABELLING_JOBS_KEY])
+
 
 # Task type gloss, shared by the create and response models so both render identically.
 _TASK_TYPE_DESCRIPTION = (
@@ -242,6 +255,10 @@ class BulkCreateItemsResponse(BaseModel):
         None,
         description="ID of the evaluator-run job that holds the scores you provided, present only when you send `evaluator_results` with the items",
     )
+    skipped_trace_ids: Optional[List[str]] = Field(
+        None,
+        description="IDs of the traces left out because they hold nothing to label, present only when you send `trace_ids`",
+    )
 
 
 class BulkUpdateItemsResponse(BaseModel):
@@ -384,12 +401,16 @@ from org_scope import ensure_owned_evaluator
 from routers.api_keys import _to_utc_iso
 from routers.org_limits import enforce_max_rows_per_eval
 from routers.traces import (
+    MAX_CONVERT_TRACES,
     MAX_METADATA_ENTRIES,
     TraceMetadataEntry,
     TraceToolCall,
     TraceTurn,
     _stored_time,
+    agent_evaluator_sources,
+    traces_or_404,
 )
+from trace_scoring import is_tool_call_trace, trace_variable_value
 from pagination import (
     OptionalPaginationParams,
     PaginatedResponse,
@@ -585,7 +606,7 @@ class AnnotationTaskResponse(BaseModel):
     # empty (use the dedicated /items and /jobs endpoints for those views).
     items: List[Dict[str, Any]] = Field(
         default=[],
-        description="The task's items, each with its agreement stats and an `is_tool_call` flag marking the rows a person labels on the tool call rather than a text reply. You get these when you fetch one task by ID, not when you list tasks",
+        description="The task's items, each with its agreement stats and an `is_tool_call` flag that says whether the item is judged on tool calls rather than a text reply. You get these when you fetch one task by ID, not when you list tasks",
     )
     jobs: List[Dict[str, Any]] = Field(
         default=[],
@@ -611,7 +632,7 @@ class EvaluatorOrderRequest(BaseModel):
 
 class EvaluatorSetRequest(BaseModel):
     evaluator_ids: List[str] = Field(
-        description="The full ordered set of evaluators the task should end up linked to, in display order. Missing ones are unlinked, new ones are linked, and the order sets their position. Send an empty list to unlink all. Each must be one you created or a built-in default",
+        description="The full ordered set of evaluators the task should end up linked to, in display order. Missing ones are unlinked, new ones are linked, and the order sets their position. Send an empty list to unlink all. A task holding tool-call items always keeps one tool-call evaluator, so Tool call correctness is linked back if none is left. Each must be one you created or a built-in default",
         examples=[["f47ac10b-58cc-4372-a567-0e02b2c3d479"]],
     )
     optional_evaluator_ids: Optional[List[str]] = Field(
@@ -810,6 +831,30 @@ def delete_annotation_task_endpoint(
     return {"message": "Annotation task deleted successfully"}
 
 
+class BulkAnnotationTaskDelete(BaseModel):
+    task_uuids: List[str] = Field(
+        min_length=1,
+        description="IDs of the annotation tasks to delete",
+        examples=[[_EXAMPLE_ID]],
+    )
+
+
+class BulkAnnotationTaskDeleteResponse(BaseModel):
+    deleted_count: int = Field(
+        description="Number deleted, excluding IDs not found in your workspace"
+    )
+
+
+@router.post("/bulk-delete", response_model=BulkAnnotationTaskDeleteResponse, summary="Bulk delete annotation tasks")
+def bulk_delete_annotation_tasks_endpoint(
+    payload: BulkAnnotationTaskDelete, ctx: OrgContext = Depends(get_current_org)
+):
+    """Soft-delete several annotation tasks with their items, jobs and evaluator runs"""
+    return BulkAnnotationTaskDeleteResponse(
+        deleted_count=bulk_delete_annotation_tasks(payload.task_uuids, ctx.org_uuid)
+    )
+
+
 # ============ Evaluator linking ============
 
 
@@ -934,15 +979,17 @@ def set_task_evaluators(
     # Validate the whole set up front so a bad id links/unlinks nothing.
     for evaluator_id in payload.evaluator_ids:
         ensure_owned_evaluator(evaluator_id, ctx.org_uuid)
-    changed = set_evaluators_for_annotation_task(
+    before_ids = [e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)]
+    set_evaluators_for_annotation_task(
         task_uuid, payload.evaluator_ids, payload.optional_evaluator_ids
     )
+    ensure_tool_call_evaluator_on_tasks(ctx.org_uuid, [task_uuid])
     current_ids = [e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)]
     return EvaluatorSetResponse(
         message="Task evaluators updated",
         evaluator_ids=current_ids,
-        linked=changed["linked"],
-        unlinked=changed["unlinked"],
+        linked=[i for i in current_ids if i not in before_ids],
+        unlinked=[i for i in before_ids if i not in current_ids],
     )
 
 
@@ -1028,15 +1075,15 @@ class ItemPayload(BaseModel):
     output: Optional[Union[str, TurnText]] = Field(None, description="The output to judge. For `llm-general` tasks")
     transcript: Optional[List[ChatTurn]] = Field(None, description="The full conversation to judge. For `conversation` tasks")
     tool_calls: Optional[List[ToolCall]] = Field(
-        None, description="Tool calls the agent made in place of a text reply. With no text reply, sending this marks the item as a tool call for a person to judge. For `llm` and `llm-general` tasks"
+        None, description="Tool calls the agent made. With no text reply, sending at least one marks the item as a tool call, which only a tool-call evaluator scores. Omit when the agent made no tool calls. For `llm` and `llm-general` tasks"
     )
     expected_tool_calls: Optional[List[ToolCall]] = Field(
         None,
-        description="Tool calls the agent should have made. Sending this marks the item as a tool call for a person to judge. For `llm` and `llm-general` tasks",
+        description="Tool calls the agent should have made, shown to the judge beside the calls the agent made. Omit to judge without expected calls. Sending this marks the item as a tool call, which only a tool-call evaluator scores. For `llm` and `llm-general` tasks",
     )
     actual_tool_calls: Optional[List[ToolCall]] = Field(
         None,
-        description="Tool calls the agent made. Sending this marks the item as a tool call for a person to judge. For `llm` and `llm-general` tasks",
+        description="Tool calls the agent made. Sending this marks the item as a tool call, which only a tool-call evaluator scores. Omit for an item judged on its text reply. For `llm` and `llm-general` tasks",
     )
     evaluator_variables: Optional[Dict[str, Dict[str, Any]]] = Field(
         None,
@@ -1056,27 +1103,43 @@ class AnnotationItemPayload(BaseModel):
     )
     annotations: Optional[Dict[str, Any]] = Field(
         None,
-        description="Human annotations to seed, keyed by evaluator ID. Each evaluator ID must be linked to the task. Put the judgement in `value`, a bool for binary or a number for rating, with optional `reasoning`. Requires `annotator_id`",
+        description="Human annotations to seed, keyed by evaluator ID. Each evaluator ID must be linked to the task. Put the judgement in `value`, a bool for binary or one of the scale's numbers for rating, with optional `reasoning`. Requires `annotator_id`",
         examples=[{_EXAMPLE_ID: {"value": True, "reasoning": "meets the bar"}}],
     )
     evaluator_results: Optional[Dict[str, Any]] = Field(
         None,
-        description="Evaluator scores to record, keyed by evaluator ID. Each evaluator ID must be linked to the task. Put the score in `value`, a bool for binary or a number within the scale for rating, with optional `reasoning` and `version_number`. Omit `version_number` to record against the evaluator's live version. An item recording a tool call takes the tool-call evaluator and no other, and every other item takes any evaluator except that one",
+        description="Evaluator scores to record, keyed by evaluator ID. Each evaluator ID must be linked to the task. Put the score in `value`, a bool for binary or a number within the scale for rating, with optional `reasoning` and `version_number`. Omit `version_number` to record against the evaluator's live version. An item recording a tool call takes only tool-call evaluators, and every other item takes any evaluator that is not a tool-call evaluator",
         examples=[{_EXAMPLE_ID: {"value": True, "reasoning": "meets the bar", "version_number": 2}}],
     )
 
 
 class BulkItemsRequest(BaseModel):
-    items: List[AnnotationItemPayload] = Field(
-        description="Items to insert. Insertion order is preserved"
+    items: Optional[List[AnnotationItemPayload]] = Field(
+        None,
+        description="Items to insert. Insertion order is preserved. Send this or `trace_ids`, not both",
+    )
+    trace_ids: Optional[List[str]] = Field(
+        None,
+        min_length=1,
+        max_length=MAX_CONVERT_TRACES,
+        description="IDs of the traces to add, one item per trace. An `llm` task takes traces from conversation agents and an `llm-general` task takes traces from basic agents. Send this or `items`, not both",
+        examples=[[_EXAMPLE_ID]],
     )
     annotator_id: Optional[str] = Field(
         None,
         min_length=36,
         max_length=36,
-        description="Annotator these initial annotations belong to. Required when any item carries annotations",
+        description="Annotator these initial annotations belong to. Required when any item carries annotations. Not allowed with `trace_ids`",
         examples=[_EXAMPLE_ID],
     )
+
+    @model_validator(mode="after")
+    def _items_or_trace_ids(self):
+        if (self.items is None) == (self.trace_ids is None):
+            raise ValueError("Send either `items` or `trace_ids`")
+        if self.trace_ids is not None and self.annotator_id is not None:
+            raise ValueError("`annotator_id` cannot be sent with `trace_ids`")
+        return self
 
 
 @router.get("/{task_uuid}/items", summary="List task items")
@@ -1219,28 +1282,16 @@ def _resolve_evaluator_results(
                 raise HTTPException(
                     status_code=400, detail=f"Evaluator {ev_id} not found"
                 )
-            # Same pairing the labelling form draws and
-            # `required_evaluator_ids_for_item` enforces: a tool-call row is
-            # answered by the tool-call evaluator alone, every other row by
-            # everything except it.
             row_is_tool_call = is_tool_call_row({"payload": payloads[idx]})
-            evaluator_is_tool_call = (
-                evaluator.get("evaluator_type") == TOOL_CALL_EVALUATOR_TYPE
-            )
-            if row_is_tool_call and not evaluator_is_tool_call:
+            if is_tool_call_evaluator(evaluator) != row_is_tool_call:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        f"items[{idx}] records a tool call, which only the "
-                        f"tool-call evaluator scores. Evaluator {ev_id} does not "
-                        f"run on it."
-                    ),
-                )
-            if evaluator_is_tool_call and not row_is_tool_call:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Evaluator {ev_id} scores tool calls, and items[{idx}] "
+                        f"items[{idx}] records a tool call, which only a "
+                        f"tool-call evaluator scores. Evaluator {ev_id} is not a "
+                        f"tool-call evaluator."
+                        if row_is_tool_call
+                        else f"Evaluator {ev_id} scores tool calls, and items[{idx}] "
                         f"records a reply rather than a tool call."
                     ),
                 )
@@ -1400,6 +1451,140 @@ def _store_evaluator_results(
     }
 
 
+def _tool_calls_as_turns(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Output tool calls as OpenAI-format assistant and tool turns, so a reply
+    item keeps the calls made before it in its conversation."""
+    turns: List[Dict[str, Any]] = []
+    for i, call in enumerate(tool_calls):
+        call_id = f"output-tool-call-{i}"
+        turns.append({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": call["tool"],
+                    "arguments": json.dumps(call.get("arguments") or {}, separators=(",", ":"), ensure_ascii=False),
+                },
+            }],
+        })
+        output = call.get("output")
+        if output is not None:
+            turns.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": output if isinstance(output, str) else json.dumps(output, separators=(",", ":"), ensure_ascii=False),
+            })
+    return turns
+
+
+def _items_from_traces(
+    task: Dict[str, Any], org_uuid: str, trace_ids: List[str]
+) -> Tuple[List[AnnotationItemPayload], List[str]]:
+    """One item per trace that has a reply or tool calls, and the IDs of the
+    traces that have neither."""
+    general = task["type"] == "llm-general"
+    if task["type"] not in ("llm", "llm-general"):
+        raise HTTPException(
+            status_code=400,
+            detail="Traces can only be added to llm and llm-general tasks",
+        )
+    traces = traces_or_404(org_uuid, trace_ids)
+    wrong_kind = [
+        t["uuid"] for t in traces if isinstance(t["input"], str) != general
+    ]
+    if wrong_kind:
+        agent_kind = "basic agents" if general else "conversation agents"
+        raise HTTPException(
+            status_code=400,
+            detail=f"This task takes traces from {agent_kind} only. These traces do not fit: {', '.join(wrong_kind)}",
+        )
+
+    evaluators = get_evaluators_for_annotation_task(task["uuid"])
+    versions = get_evaluator_versions_by_uuids(
+        [e["live_version_id"] for e in evaluators if e.get("live_version_id")]
+    )
+    declared = {
+        e["uuid"]: names
+        for e in evaluators
+        if (names := [
+            v["name"]
+            for v in (versions.get(e.get("live_version_id") or "") or {}).get("variables") or []
+        ])
+    }
+    sources_by_agent = {
+        agent_id: agent_evaluator_sources(agent_id, list(declared))[0]
+        for agent_id in dict.fromkeys(t["agent_id"] for t in traces)
+    } if declared else {}
+
+    items: List[AnnotationItemPayload] = []
+    skipped: List[str] = []
+    unfit: List[str] = []
+    for t in traces:
+        output = t["output"] or {}
+        response = output.get("response")
+        tool_calls = output.get("tool_calls") or []
+        tool_only = is_tool_call_trace(t)
+        # The same blank characters is_tool_call_trace ignores.
+        if (not tool_only and not (response or "").strip(" \t\n\r")) or (general and not t["input"].strip()):
+            skipped.append(t["uuid"])
+            continue
+        given = t["input"] if general else [
+            turn for turn in t["input"] if turn.get("role") != "system"
+        ]
+        given_key, reply_key = ("input", "output") if general else ("chat_history", "agent_response")
+        if tool_only:
+            item: Dict[str, Any] = {
+                given_key: given,
+                reply_key: "",
+                "expected_tool_calls": [],
+                "actual_tool_calls": tool_calls,
+            }
+        else:
+            sources = sources_by_agent.get(t["agent_id"], {})
+            item = {
+                given_key: given if general else given + _tool_calls_as_turns(tool_calls),
+                reply_key: response,
+                "evaluator_variables": {
+                    ev_id: {
+                        name: (
+                            trace_variable_value(t, source)
+                            if (source := sources.get(ev_id, {}).get(name))
+                            else None
+                        ) or ""
+                        for name in names
+                    }
+                    for ev_id, names in declared.items()
+                },
+            }
+        metadata = list(t["metadata"] or [])
+        metadata += [
+            {"key": key, "value": t[key]}
+            for key in ("conversation_id", "message_id")
+            if t[key]
+        ]
+        if t["labels"]:
+            metadata.append({"key": "labels", "value": ", ".join(t["labels"])})
+        try:
+            items.append(AnnotationItemPayload.model_validate({
+                "payload": {"name": t["uuid"], **item},
+                "metadata": metadata[:MAX_METADATA_ENTRIES],
+            }))
+        except ValidationError as e:
+            unfit.append(f'{t["uuid"]} ({e.errors()[0]["msg"]})')
+    if unfit:
+        raise HTTPException(
+            status_code=400,
+            detail=f"These traces cannot be turned into labelling items: {', '.join(unfit)}",
+        )
+    if not items:
+        raise HTTPException(
+            status_code=400,
+            detail="None of these traces has anything to label",
+        )
+    return items, skipped
+
+
 @router.post("/{task_uuid}/items", response_model=BulkCreateItemsResponse, response_model_exclude_none=True, summary="Bulk create items", tags=["Public API"])
 def bulk_create_items(
     task_uuid: str = Path(
@@ -1411,13 +1596,13 @@ def bulk_create_items(
 ):
     """Bulk-create annotation items in a task, optionally seeding human annotations"""
     task = _ensure_owned_task(task_uuid, ctx.org_uuid)
+    skipped_trace_ids: Optional[List[str]] = None
+    if payload.trace_ids is not None:
+        payload.items, skipped_trace_ids = _items_from_traces(
+            task, ctx.org_uuid, payload.trace_ids
+        )
     if not payload.items:
         raise HTTPException(status_code=400, detail="items must be non-empty")
-    if not get_evaluators_for_annotation_task(task_uuid):
-        raise HTTPException(
-            status_code=400,
-            detail="Link at least one evaluator to this task before adding items",
-        )
 
     payloads = [it.payload.model_dump(exclude_none=True) for it in payload.items]
     metadatas = [it.model_dump()["metadata"] for it in payload.items]
@@ -1496,18 +1681,17 @@ def bulk_create_items(
             },
         )
 
-    # A tool-call row is answered by a person, never a judge, so the
-    # workspace's tool-call evaluator has to be on the task before anyone
-    # opens the labelling form. `add_evaluator_to_annotation_task` inserts
-    # unconditionally on an active link, so skip when it is already there:
-    # later batches must not duplicate the link or move its display position.
-    # A workspace that deleted its copy simply gets no link.
     if any(is_tool_call_row({"payload": p}) for p in payloads):
-        tool_call_evaluator = get_tool_call_evaluator_for_org(ctx.org_uuid)
-        if tool_call_evaluator and tool_call_evaluator["uuid"] not in {
-            e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)
-        }:
-            add_evaluator_to_annotation_task(task_uuid, tool_call_evaluator["uuid"])
+        ensure_tool_call_evaluator_on_tasks(
+            ctx.org_uuid, [task_uuid], has_tool_call_items=True
+        )
+    # After the link above, so a batch of tool calls is enough on its own.
+    task_evaluators = get_evaluators_for_annotation_task(task_uuid)
+    if not task_evaluators:
+        raise HTTPException(
+            status_code=400,
+            detail="Link at least one evaluator to this task before adding items",
+        )
 
     annotator: Optional[Dict[str, Any]] = None
     linked_evaluator_ids: set = set()
@@ -1516,8 +1700,17 @@ def bulk_create_items(
         if not annotator or annotator.get("org_uuid") != ctx.org_uuid:
             # 404 (not 403) — avoid leaking existence
             raise HTTPException(status_code=404, detail="Annotator not found")
-        linked_evaluator_ids = {
-            e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)
+        linked_evaluator_ids = {e["uuid"] for e in task_evaluators}
+        # The labelling form draws a button only for the scores on a rating's
+        # live scale, so any other stored score would look unanswered.
+        rating_options = {
+            e["uuid"]: sorted(
+                point["value"]
+                for point in (e["output_config"] or {}).get("scale") or []
+                if isinstance(point.get("value"), (int, float))
+            )
+            for e in _enrich_evaluators_with_live_version(task_evaluators)
+            if e.get("output_type") == "rating"
         }
         for idx, it in enumerate(items_with_annotations):
             if not isinstance(it.annotations, dict):
@@ -1568,6 +1761,16 @@ def bulk_create_items(
                             f"reads but won't count toward agreement aggregates.)"
                         ),
                     )
+                options = rating_options.get(ev_id)
+                value = raw["value"]
+                if options and (isinstance(value, bool) or value not in options):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"items[{idx}].annotations[{ev_id!r}].value {value!r} is not an "
+                            f"option of this evaluator. Use one of {options}"
+                        ),
+                    )
 
     # Resolve before any write so a bad score creates nothing, the same way a
     # name conflict does.
@@ -1606,6 +1809,7 @@ def bulk_create_items(
             item_uuids=all_item_uuids,
             public_token=public_token,
             status="pending",
+            **_labelling_job_defaults(ctx.org_uuid),
         )
         # Re-validate every requested evaluator_id against the job's own
         # snapshot, not the pre-creation linked set. Concurrent
@@ -1614,7 +1818,8 @@ def bulk_create_items(
         # annotations on slots the job doesn't own, polluting downstream
         # `annotations`-by-task reads. Same contract enforced by the
         # public-form upsert endpoint in `routers/public.py`.
-        snapshot_evaluator_ids = set(get_evaluator_ids_for_job(job_uuid))
+        job_evaluators = get_evaluators_for_job(job_uuid)
+        snapshot_evaluator_ids = {ev["uuid"] for ev in job_evaluators}
         snapshot_mismatch: List[str] = []
         for it in payload.items:
             if not it.annotations:
@@ -1666,25 +1871,16 @@ def bulk_create_items(
         # Auto-complete contract: every REQUIRED slot an item actually shows
         # must have a row, and every item must carry at least one judgement
         # (so a job whose evaluators are all optional still needs the
-        # annotator to visit each item). A tool-call row shows only the
-        # tool-call evaluator, every other row shows everything except it
+        # annotator to visit each item). A tool-call row shows only tool-call
+        # evaluators, every other row shows every other evaluator
         # (required_evaluator_ids_for_item). Same source of truth as the
         # public-form auto-complete path — see also the snapshot-mismatch gate
         # above, which measures against the full snapshot instead.
-        required_evaluator_ids = set(
-            get_evaluator_ids_for_job(job_uuid, required_only=True)
-        )
-        tool_call_evaluator_ids = {
-            ev["uuid"]
-            for ev in get_evaluators_for_job(job_uuid)
-            if ev.get("evaluator_type") == TOOL_CALL_EVALUATOR_TYPE
-        }
+        required_evaluators = [ev for ev in job_evaluators if not ev["is_optional"]]
         items_fully_annotated = all(
             it.annotations
             and required_evaluator_ids_for_item(
-                {"payload": payloads[i]},
-                required_evaluator_ids,
-                tool_call_evaluator_ids,
+                {"payload": payloads[i]}, required_evaluators
             ).issubset(set(it.annotations.keys()))
             for i, it in enumerate(payload.items)
         )
@@ -1714,6 +1910,7 @@ def bulk_create_items(
     return {
         "item_ids": new_uuids,
         "count": len(new_uuids),
+        "skipped_trace_ids": skipped_trace_ids,
         **_store_evaluator_results(
             task_uuid, ctx, resolved_results, item_uuid_by_index, payloads, metadatas
         ),
@@ -1808,6 +2005,7 @@ def bulk_update_items(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    ensure_tool_call_evaluator_on_tasks(ctx.org_uuid, [task_uuid])
     return {"updated_count": updated_count}
 
 
@@ -1960,13 +2158,17 @@ class CreateJobsRequest(BaseModel):
         description="Subset of the task's linked evaluators to show in these jobs. Must be a subset of the current links, an empty list gives a 400. Applies to every annotator's job. Omit (`None`) to snapshot every linked evaluator",
         examples=[[_EXAMPLE_ID]],
     )
-    comments_enabled: bool = Field(
-        True,
-        description="When `true`, the labelling form lets the annotator leave a comment on each item",
+    comments_enabled: Optional[bool] = Field(
+        None,
+        description="When `true`, the labelling form lets the annotator leave a comment on each item. Omit to use the workspace's default",
     )
-    reasoning_mode: ReasoningMode = Field(
-        "optional",
-        description="How the labelling form treats the reasoning box on each judgement. `optional` shows it, `required` shows it and asks the annotator to fill it in, `hidden` leaves it out",
+    show_rating_scores: Optional[bool] = Field(
+        None,
+        description="When `true`, the labelling form shows the score beside the name of each option on rating evaluators. `false` shows the name only. Omit to use the workspace's default",
+    )
+    reasoning_mode: Optional[ReasoningMode] = Field(
+        None,
+        description="How the labelling form treats the reasoning box on each judgement. `optional` shows it, `required` shows it and asks the annotator to fill it in, `hidden` leaves it out. Omit to use the workspace's default",
     )
     evaluator_reasoning_modes: Optional[Dict[str, ReasoningMode]] = Field(
         None,
@@ -2129,6 +2331,11 @@ def create_jobs(
             detail=f"item_ids not in this task: {invalid}",
         )
 
+    form_settings = _labelling_job_defaults(ctx.org_uuid)
+    form_settings.update(
+        payload.model_dump(include=set(form_settings), exclude_none=True)
+    )
+
     jobs_created = []
     for annotator_id in payload.annotator_ids:
         public_token = secrets.token_urlsafe(24)
@@ -2138,9 +2345,8 @@ def create_jobs(
             item_uuids=target_ids,
             public_token=public_token,
             evaluator_ids=evaluator_ids,
-            comments_enabled=payload.comments_enabled,
-            reasoning_mode=payload.reasoning_mode,
             evaluator_reasoning_modes=payload.evaluator_reasoning_modes,
+            **form_settings,
         )
         jobs_created.append(
             {
@@ -2300,7 +2506,11 @@ class EvaluatorRunRequestEntry(BaseModel):
 
 class EvaluatorRunStartRequest(BaseModel):
     evaluators: List[EvaluatorRunRequestEntry] = Field(
-        description="The evaluators to run. Each must be linked to the task"
+        description=(
+            "The evaluators to run. Each must be linked to the task. "
+            "Items that none of the chosen evaluators can judge are left out, and so are evaluators "
+            "that can judge none of the chosen items, so `item_count` and `evaluator_count` can be lower than what you sent"
+        )
     )
     item_ids: List[str] = Field(
         default=[],
@@ -2367,7 +2577,6 @@ def start_evaluator_run(
             )
         items_by_id = {it["uuid"]: it for it in all_items}
         items = [items_by_id[i] for i in target_ids]
-        item_ids_persisted: List[str] = target_ids
     else:
         if not payload.item_ids:
             raise HTTPException(
@@ -2393,34 +2602,43 @@ def start_evaluator_run(
                 ordered_subset_ids.append(i)
         items_by_id = {it["uuid"]: it for it in all_items}
         items = [items_by_id[i] for i in ordered_subset_ids]
-        item_ids_persisted = ordered_subset_ids
 
-    # Tool-call rows (agent output is a tool call, no text) can't be scored by
-    # an LLM judge, so they never enter the run at all — not in `items`, not
-    # in `item_ids_persisted`, not in the item count. A caller that picks
-    # explicit rows already leaves these out; this catches `select_all` and
-    # any other path the frontend can't filter itself.
-    items = [it for it in items if not is_tool_call_row(it)]
+    linked = {
+        e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)
+    }
+    requested = [e.dict() for e in payload.evaluators]
+    try:
+        resolved = _resolve_evaluator_dicts(requested, linked)
+    except EvaluatorResolutionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Rows no chosen evaluator pairs with never enter the run, and evaluators
+    # no chosen row pairs with are not recorded as having run.
+    fits = {
+        it["uuid"]: evaluators_fitting_row(resolved, is_tool_call_row(it))
+        for it in items
+    }
+    items = [it for it in items if fits[it["uuid"]]]
     item_ids_persisted = [it["uuid"] for it in items]
     if not items:
         raise HTTPException(
             status_code=400,
             detail=(
-                "The chosen items evaluate one or more tool calls, which "
-                "only supports human review today. Evaluators do not run "
-                "on them."
+                "None of the selected evaluators fit the chosen items. "
+                "Tool-call items need a tool-call evaluator, and every other "
+                "item needs an evaluator that is not a tool-call evaluator."
             ),
         )
-
-    linked = {
-        e["uuid"] for e in get_evaluators_for_annotation_task(task_uuid)
-    }
-    try:
-        resolved = _resolve_evaluator_dicts(
-            [e.dict() for e in payload.evaluators], linked
-        )
-    except EvaluatorResolutionError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    paired = {ev["uuid"] for it in items for ev in fits[it["uuid"]]}
+    if len(paired) < len(resolved):
+        # Resolved again so the stored names are deduped over the kept
+        # evaluators only, matching what a queued job resolves later.
+        try:
+            resolved = _resolve_evaluator_dicts(
+                [r for r in requested if r["evaluator_id"] in paired], linked
+            )
+        except EvaluatorResolutionError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     enforce_max_rows_per_eval(ctx.org_uuid, len(items), "labelling_evaluator_run")
 
@@ -3656,6 +3874,15 @@ def unlink_evaluator_from_task(
 ):
     """Unlink an evaluator from a task without changing existing job snapshots"""
     _ensure_owned_task(task_uuid, ctx.org_uuid)
+    linked = get_evaluators_for_annotation_task(task_uuid)
+    tool_call_ids = {e["uuid"] for e in linked if is_tool_call_evaluator(e)}
+    if tool_call_ids == {evaluator_uuid} and any(
+        is_tool_call_row(item) for item in get_annotation_items_for_task(task_uuid)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="This task's tool call items need a tool call evaluator. Link another one before unlinking this one",
+        )
     removed = remove_evaluator_from_annotation_task(task_uuid, evaluator_uuid)
     if not removed:
         raise HTTPException(

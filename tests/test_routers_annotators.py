@@ -99,3 +99,34 @@ def test_annotator_detail_and_delete_stay_jwt_only(client):
     assert client.get(f"/annotators/{created['uuid']}", headers=key_headers).status_code == 403
     assert client.delete(f"/annotators/{created['uuid']}", headers=key_headers).status_code == 403
     assert client.delete(f"/annotators/{created['uuid']}", headers=h).status_code == 200
+
+
+def test_bulk_delete_annotators(client):
+    h = _signup(client)
+    h_other = _signup(client)
+
+    def make(headers):
+        return client.post(
+            "/annotators", json={"name": f"ann-{uuid.uuid4().hex[:6]}"}, headers=headers
+        ).json()["uuid"]
+
+    a, b, kept, foreign = make(h), make(h), make(h), make(h_other)
+
+    res = client.post(
+        "/annotators/bulk-delete",
+        json={"annotator_uuids": [a, b, foreign, str(uuid.uuid4())]},
+        headers=h,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json() == {"deleted_count": 2}
+
+    listed = {x["uuid"] for x in client.get("/annotators", headers=h).json()}
+    assert a not in listed and b not in listed and kept in listed
+    assert foreign in {x["uuid"] for x in client.get("/annotators", headers=h_other).json()}
+
+    assert client.post("/annotators/bulk-delete", json={"annotator_uuids": [a]}, headers=h).json() == {"deleted_count": 0}
+    assert client.post("/annotators/bulk-delete", json={"annotator_uuids": []}, headers=h).status_code == 422
+    raw = _raw_key(client, h)
+    assert client.post(
+        "/annotators/bulk-delete", json={"annotator_uuids": [kept]}, headers={"X-API-Key": raw}
+    ).status_code == 403

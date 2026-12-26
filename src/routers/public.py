@@ -24,7 +24,6 @@ from db import (
     get_job_by_share_token,
     get_agent_test_job_by_share_token,
     get_simulation_job_by_share_token,
-    get_simulation_jobs_for_simulation,
     get_annotation_job_by_token,
     get_annotation_job_by_view_token,
     get_annotation_task,
@@ -54,7 +53,11 @@ from db import (
 from provider_keys import provider_env
 from provider_status import PROVIDER_ENV_VARS
 from routers.agents import _sanitize_headers
-from routers.traces import TraceFeedbackResponse, TraceFeedbackUpdate
+from routers.traces import (
+    TraceFeedbackResponse,
+    TraceFeedbackUpdate,
+    rescore_for_new_feedback_comment,
+)
 from auth_utils import get_optional_user_id
 from routers.org_limits import daily_message_limit, effective_limits, record_limit_hit
 from shared_enums import DEFAULT_AGENT_INTERACTION_TYPE, EvaluatorType
@@ -67,6 +70,7 @@ from utils import (
     env_int,
     public_url_error,
     with_calibrate_eval_header,
+    agent_system_prompt,
     TaskStatus,
     AnnotationStatus,
     SimulationRunType,
@@ -121,7 +125,6 @@ from routers.annotation_tasks import (
 )
 from annotation_eval_runner import (
     ANNOTATION_EVAL_JOB_TYPE,
-    TOOL_CALL_EVALUATOR_TYPE,
     required_evaluator_ids_for_item,
 )
 
@@ -441,19 +444,6 @@ def _build_simulation_results_with_presigned_urls(
             logger.warning(f"Failed to generate audio URLs for public endpoint: {exc}")
 
     return simulation_results
-
-
-def _get_simulation_run_name(job: Dict[str, Any]) -> str:
-    """Return 'Run N' by looking at the job's position among sibling jobs."""
-    simulation_id = job.get("simulation_id")
-    if not simulation_id:
-        return "Run 1"
-    all_jobs = get_simulation_jobs_for_simulation(simulation_id)
-    sorted_jobs = sorted(all_jobs, key=lambda j: j.get("created_at", ""))
-    for idx, j in enumerate(sorted_jobs, start=1):
-        if j["uuid"] == job["uuid"]:
-            return f"Run {idx}"
-    return "Run 1"
 
 
 def _ensure_valid_public_share_token(share_token: str) -> None:
@@ -845,11 +835,9 @@ def get_public_simulation_run(
         job.get("details") or {}, simulation_results
     )
 
-    run_name = _get_simulation_run_name(job)
-
     return PublicSimulationRunResponse(
         task_id=task_id,
-        name=run_name,
+        name=f"Run {job['run_number']}",
         status=status,
         type=job["type"],
         updated_at=job["updated_at"],
@@ -973,8 +961,8 @@ def _build_annotation_job_payload(
     labels they're looking at.
 
     Each item carries `is_tool_call` (stamped by `get_job_items`): true when
-    the row's agent output is a tool call rather than text. The form draws the
-    tool-call evaluator only on those rows and every other evaluator only on
+    the row's agent output is a tool call rather than text. The form draws
+    tool-call evaluators only on those rows and every other evaluator only on
     the rest, pairing this flag against each entry's `evaluator_type`."""
     task = get_annotation_task(job["task_id"])
     if not task:
@@ -1016,6 +1004,7 @@ def _build_annotation_job_payload(
             "created_at": job["created_at"],
             "completed_at": job.get("completed_at"),
             "comments_enabled": bool(job.get("comments_enabled", 1)),
+            "show_rating_scores": bool(job.get("show_rating_scores", 1)),
             "reasoning_mode": job_reasoning_mode,
         },
         "annotator": {
@@ -1159,8 +1148,8 @@ def upsert_public_annotations(
 
     # Auto-complete: every required slot each item actually shows must have a
     # row, and every item must carry at least one judgement. A tool-call row
-    # shows only the tool-call evaluator, every other row shows everything
-    # except it (required_evaluator_ids_for_item). The second condition is
+    # shows only tool-call evaluators, every other row shows every other
+    # evaluator (required_evaluator_ids_for_item). The second condition is
     # what makes a job whose evaluators are all optional still
     # require the annotator to visit each item, rather than completing on the
     # first save. We re-check on every save (including post-completion edits)
@@ -1171,14 +1160,9 @@ def upsert_public_annotations(
     # so post-creation link/unlink on the parent task can't shift the
     # completion bar under the annotator.
     job_items = get_job_items(job["uuid"])
-    required_evaluator_ids = get_evaluator_ids_for_job(
-        job["uuid"], required_only=True
-    )
-    tool_call_evaluator_ids = {
-        ev["uuid"]
-        for ev in get_evaluators_for_job(job["uuid"])
-        if ev.get("evaluator_type") == TOOL_CALL_EVALUATOR_TYPE
-    }
+    required_evaluators = [
+        ev for ev in get_evaluators_for_job(job["uuid"]) if not ev["is_optional"]
+    ]
     job_annotations = get_annotations_for_job(job["uuid"])
     annotated_pairs = {
         (a["item_id"], a.get("evaluator_id"))
@@ -1188,9 +1172,7 @@ def upsert_public_annotations(
     expected_pairs = {
         (it["uuid"], ev_id)
         for it in job_items
-        for ev_id in required_evaluator_ids_for_item(
-            it, required_evaluator_ids, tool_call_evaluator_ids
-        )
+        for ev_id in required_evaluator_ids_for_item(it, required_evaluators)
     }
     items_touched = {a["item_id"] for a in job_annotations}
     completed = (
@@ -1368,7 +1350,7 @@ def _prepare_chat_reply(
         if org_env is not None and not api_key:
             raise _chat_error(503, "agent_unavailable")
         chat["llm"] = {
-            "system_prompt": config.get("system_prompt", ""),
+            "system_prompt": agent_system_prompt(config),
             "tools": build_tool_configs(get_tools_for_agent(agent["uuid"])),
             "model": llm.get("model", default_agent_llm_model()),
             "provider": provider,
@@ -1382,6 +1364,14 @@ class PublicAgentChatResponse(BaseModel):
     agent_name: str = Field(description="Name of the agent you can chat with")
     interaction_type: Literal["conversation", "general"] = Field(
         description="`conversation` for an agent that talks back and forth, `general` for one that answers each message on its own"
+    )
+    agent_id: Optional[str] = Field(
+        None,
+        description="ID of the agent. Only filled in when you are signed in as a member of the agent's workspace",
+    )
+    org_uuid: Optional[str] = Field(
+        None,
+        description="ID of the agent's workspace. Only filled in when you are signed in as a member of that workspace",
     )
 
 
@@ -1426,9 +1416,12 @@ def get_public_agent_chat(
 ):
     """Get the agent a chat link lets you talk to"""
     agent = _chat_link_agent(token, user_id)
+    is_member = bool(user_id and get_member_role(agent["org_uuid"], user_id))
     return PublicAgentChatResponse(
         agent_name=agent["name"],
         interaction_type=agent.get("interaction_type") or DEFAULT_AGENT_INTERACTION_TYPE,
+        agent_id=agent["uuid"] if is_member else None,
+        org_uuid=agent["org_uuid"] if is_member else None,
     )
 
 
@@ -1517,4 +1510,5 @@ def set_public_agent_chat_feedback(
         or not set_trace_feedback(agent["org_uuid"], trace_uuid, body.is_correct, body.comment)
     ):
         raise _chat_error(404, "not_found")
+    rescore_for_new_feedback_comment(agent["org_uuid"], trace, body)
     return {"feedback": get_trace(agent["org_uuid"], trace_uuid)["feedback"]}

@@ -281,8 +281,9 @@ EVALUATOR_TYPE_DESCRIPTION = (
     "- `llm`: a reply with its conversation history\n"
     "- `llm-general`: a standalone input and output pair\n"
     "- `conversation`: a full conversation\n"
-    "- `tool-call`: whether the agent called the right tool, labelled by a person\n"
+    "- `tool-call`: the tool calls an agent made\n"
 )
+TOOL_CALL_EVALUATOR_TYPE = "tool-call"
 DATA_TYPE_DESCRIPTION = (
     "The modality the judge reads:\n\n"
     "- `text`\n"
@@ -300,7 +301,10 @@ EvalJobType = Literal["stt-eval", "tts-eval", "annotation-eval"]
 # (Literal requires literal members, so the vocabulary is mirrored here).
 AnnotationTaskTypeLiteral = Literal["stt", "llm", "llm-general", "conversation", "tts"]
 MemberRoleLiteral = Literal["owner", "admin"]  # mirrors DB CHECK(role IN ('owner','admin'))
+# How a labelling form treats the reasoning box on a judgement.
+ReasoningMode = Literal["optional", "required", "hidden"]
 EvaluatorUuid = Annotated[str, StringConstraints(min_length=36, max_length=36)]
+NonBlankStr = Annotated[str, StringConstraints(pattern=r"\S")]
 TestUuid = Annotated[str, StringConstraints(min_length=36, max_length=36)]
 
 # Evaluator names that collide with reserved bulk-CSV output columns (an
@@ -1069,6 +1073,17 @@ def judge_turn(turn: Any) -> Any:
     return {k: v for k, v in turn.items() if k in JUDGE_TURN_KEYS}
 
 
+def is_tool_call_evaluator(ev: Dict[str, Any]) -> bool:
+    return ev.get("evaluator_type") == TOOL_CALL_EVALUATOR_TYPE
+
+
+def evaluators_fitting_row(
+    evaluators: List[Dict[str, Any]], row_is_tool_call: bool
+) -> List[Dict[str, Any]]:
+    """Tool-call evaluators judge only tool-call rows, every other evaluator only the rest."""
+    return [ev for ev in evaluators if is_tool_call_evaluator(ev) == row_is_tool_call]
+
+
 def is_tool_call_row(item: Dict[str, Any]) -> bool:
     """True when an annotation item is judged on the tool call it made rather
     than on a text reply. Safe on any item — returns False for stt/tts/
@@ -1077,8 +1092,8 @@ def is_tool_call_row(item: Dict[str, Any]) -> bool:
     Two shapes qualify. An item built from a tool-call test or trace carries
     `expected_tool_calls` / `actual_tool_calls`, and the mere presence of
     either list settles it whatever the agent produced: an agent that answered
-    in words instead of calling the tool is the failure a person is there to
-    mark, and the empty list it leaves behind must not read as a text row.
+    in words instead of calling the tool is the failure being judged, and the
+    empty list it leaves behind must not read as a text row.
     Any other item qualifies only the original way — a tool call in place of a
     reply: no `agent_response` / `output` text and a non-empty `tool_calls`
     list.
@@ -2096,6 +2111,33 @@ def read_leaderboard_xlsx(leaderboard_dir: Path) -> Optional[List[dict]]:
 def utc_now() -> str:
     """UTC in the text form SQLite writes for CURRENT_TIMESTAMP."""
     return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+KNOWLEDGE_BASE_CONFIG_KEY = "knowledge_base"
+KNOWLEDGE_BASE_MAX_CHARS = 5000
+
+
+def knowledge_base_text(config: Optional[Dict[str, Any]]) -> str:
+    knowledge_base = (config or {}).get(KNOWLEDGE_BASE_CONFIG_KEY)
+    if not isinstance(knowledge_base, dict):
+        return ""
+    text = knowledge_base.get("text")
+    return text.strip() if isinstance(text, str) else ""
+
+
+def agent_system_prompt(config: Optional[Dict[str, Any]]) -> Any:
+    """The system prompt a built agent's model reads: its own prompt, followed by
+    its knowledge base when it has one."""
+    prompt = (config or {}).get("system_prompt", "")
+    knowledge_base = knowledge_base_text(config)
+    if not knowledge_base:
+        return prompt
+    section = (
+        "# Knowledge base\n\n"
+        "Use the information below to answer the user's questions.\n\n"
+        f"{knowledge_base}"
+    )
+    return f"{prompt}\n\n{section}" if prompt else section
 
 
 TRACES_CONFIG_KEY = "traces"

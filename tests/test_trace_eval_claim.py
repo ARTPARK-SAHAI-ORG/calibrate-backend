@@ -459,7 +459,7 @@ def test_a_conversation_run_sends_history_and_tool_calls():
         org,
         agent,
         input=[{"role": "user", "content": "when?"}],
-        output={"response": "", "tool_calls": calls},
+        output={"response": "Week 14.", "tool_calls": calls},
     )
     evaluator_uuid, version_uuid = _evaluator(org, name="Correctness")
     run = _run(org, agent, trace, [(evaluator_uuid, version_uuid)])
@@ -470,7 +470,297 @@ def test_a_conversation_run_sends_history_and_tool_calls():
     item = invoke.captured["dataset"][0]
     assert item["test_case"]["history"] == [{"role": "user", "content": "when?"}]
     assert "input" not in item["test_case"]
-    assert item["output"] == {"response": "", "tool_calls": calls}
+    assert item["output"] == {"response": "Week 14.", "tool_calls": calls}
+
+
+_TOOL_ONLY = {"response": "", "tool_calls": [{"tool": "get_schedule", "arguments": {"weeks": 14}}]}
+
+
+def _never_invoked(*args, **kwargs):
+    raise AssertionError("the judge must not be invoked")
+
+
+def _criteria_names(item: dict) -> list[str]:
+    return [ref["name"] for ref in item["test_case"]["evaluation"]["criteria"]]
+
+
+def test_a_mixed_batch_scores_each_trace_with_only_its_own_evaluators():
+    org = _org()
+    agent = _agent(org)
+    reply_ev = _evaluator(org, name="Correctness")
+    tool_ev = _evaluator(org, name="Tools", evaluator_type="tool-call")
+    reply_run = _run(org, agent, _trace(org, agent), [reply_ev, tool_ev], available_at=1)
+    tool_run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [], available_at=2)
+
+    invoke = _invoker(
+        [
+            _judged(reply_run, {"Correctness": {"match": True}}),
+            _judged(tool_run, {"Tools": {"match": False}}),
+        ]
+    )
+    ts.claim_and_score_batch(now=_at(1000), invoke=invoke)
+
+    by_run = {item["test_case"]["id"]: item for item in invoke.captured["dataset"]}
+    assert _criteria_names(by_run[reply_run]) == ["Correctness"]
+    assert _criteria_names(by_run[tool_run]) == ["Tools"]
+    assert by_run[reply_run]["output"]["response"] == "hello"
+    assert by_run[tool_run]["test_case"]["evaluation"]["type"] == "tool_call_judge"
+    assert by_run[tool_run]["output"] == _TOOL_ONLY
+    assert {ev["name"] for ev in invoke.captured["config"]["evaluators"]} == {
+        "Correctness",
+        "Tools",
+    }
+    assert _status(reply_run) == _status(tool_run) == RunStatus.COMPLETED.value
+    assert [s["evaluator_uuid"] for s in db.get_trace_eval_scores(reply_run)] == [reply_ev[0]]
+    assert [s["evaluator_uuid"] for s in db.get_trace_eval_scores(tool_run)] == [tool_ev[0]]
+
+
+def test_a_tool_call_trace_with_only_reply_evaluators_is_skipped_without_a_judge_call():
+    org = _org()
+    agent = _agent(org)
+    run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [_evaluator(org)])
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_never_invoked)
+
+    row = db.get_trace_eval_run(run)
+    assert row["status"] == RunStatus.SKIPPED.value
+    assert row["error"] == "no_tool_call_evaluator"
+    assert db.get_trace_eval_scores(run) == []
+
+
+def _unusable_tool_call_evaluator(org):
+    """A tool-call evaluator whose live version declares a variable, so trace scoring cannot use it."""
+    ev = db.create_evaluator(
+        name=f"tc-{uuid.uuid4().hex[:6]}",
+        evaluator_type="tool-call",
+        org_uuid=org,
+        owner_user_id=str(uuid.uuid4()),
+        output_type="binary",
+    )
+    version = db.create_evaluator_version(ev, "openai/gpt-4.1", "Judge {{x}}", variables=[{"name": "x"}])
+    db.set_evaluator_live_version(ev, version["uuid"])
+    return ev, version["uuid"]
+
+
+def test_a_tool_call_trace_with_a_linked_tool_call_evaluator_that_cannot_run_keeps_the_general_reason():
+    org = _org()
+    agent = _agent(org)
+    run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [_unusable_tool_call_evaluator(org)])
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_never_invoked)
+
+    assert db.get_trace_eval_run(run)["error"] == "no_usable_evaluators"
+
+
+def test_a_tool_call_trace_beside_a_reply_evaluator_and_a_broken_tool_call_one_keeps_the_general_reason():
+    org = _org()
+    agent = _agent(org)
+    reply_ev = _evaluator(org, name="Correctness")
+    reply_run = _run(org, agent, _trace(org, agent), [reply_ev, _unusable_tool_call_evaluator(org)], available_at=1)
+    tool_run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [], available_at=2)
+
+    ts.claim_and_score_batch(
+        now=_at(1000), invoke=_invoker([_judged(reply_run, {"Correctness": {"match": True}})])
+    )
+
+    assert _status(reply_run) == RunStatus.COMPLETED.value
+    assert db.get_trace_eval_run(tool_run)["error"] == "no_usable_evaluators"
+
+
+def test_a_tool_call_trace_on_an_agent_with_no_evaluators_says_the_tool_call_one_is_missing():
+    org = _org()
+    agent = _agent(org)
+    tool_run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [], available_at=1)
+    reply_run = _run(org, agent, _trace(org, agent), [], available_at=2)
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_never_invoked)
+
+    assert db.get_trace_eval_run(tool_run)["error"] == "no_tool_call_evaluator"
+    assert db.get_trace_eval_run(reply_run)["error"] == "no_usable_evaluators"
+
+
+def test_a_batch_of_only_skipped_runs_never_calls_the_cli():
+    org = _org()
+    agent = _agent(org)
+    tool_ev = _evaluator(org, evaluator_type="tool-call")
+    runs = [_run(org, agent, _trace(org, agent), [tool_ev], available_at=i) for i in (1, 2)]
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_never_invoked)
+
+    for run in runs:
+        row = db.get_trace_eval_run(run)
+        assert row["status"] == RunStatus.SKIPPED.value
+        assert row["error"] == "no_usable_evaluators"
+
+
+def test_a_skipped_run_stays_out_of_the_call_while_the_rest_are_scored():
+    org = _org()
+    agent = _agent(org)
+    reply_ev = _evaluator(org, name="Correctness")
+    reply_run = _run(org, agent, _trace(org, agent), [reply_ev], available_at=1)
+    tool_run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [], available_at=2)
+
+    invoke = _invoker([_judged(reply_run, {"Correctness": {"match": True}})])
+    ts.claim_and_score_batch(now=_at(1000), invoke=invoke)
+
+    assert [item["test_case"]["id"] for item in invoke.captured["dataset"]] == [reply_run]
+    assert _status(reply_run) == RunStatus.COMPLETED.value
+    assert db.get_trace_eval_run(tool_run)["error"] == "no_tool_call_evaluator"
+
+
+def test_a_result_naming_another_kinds_evaluator_is_not_settled():
+    org = _org()
+    agent = _agent(org)
+    reply_ev = _evaluator(org, name="Correctness")
+    tool_ev = _evaluator(org, name="Tools", evaluator_type="tool-call")
+    run = _run(org, agent, _trace(org, agent, output=_TOOL_ONLY), [reply_ev, tool_ev])
+
+    ts.claim_and_score_batch(
+        now=_at(1000),
+        invoke=_invoker(
+            [_judged(run, {"Tools": {"match": True}, "Correctness": {"match": True}})]
+        ),
+    )
+
+    assert _status(run) == RunStatus.PENDING.value
+    assert db.get_trace_eval_scores(run) == []
+
+
+def _nurse_evaluator(org: str, agent: dict) -> tuple[str, str]:
+    """An evaluator whose `{{nurse_reply}}` comes from the trace's `expert_answer`."""
+    ev = db.create_evaluator(
+        name="Matches nurse",
+        evaluator_type="llm",
+        org_uuid=org,
+        owner_user_id=str(uuid.uuid4()),
+        output_type="binary",
+    )
+    version = db.create_evaluator_version(
+        ev, "openai/gpt-4.1", "Compare {{nurse_reply}}.", variables=[{"name": "nurse_reply"}]
+    )
+    db.set_evaluator_live_version(ev, version["uuid"])
+    db.add_evaluator_to_agent(agent["uuid"], ev)
+    db.set_agent_evaluator_trace_variables(
+        agent["uuid"], ev, {"nurse_reply": "metadata.expert_answer"}
+    )
+    return ev, version["uuid"]
+
+
+_EXPERT_ANSWER = [{"key": "expert_answer", "value": "Give fluids."}]
+
+
+def _scored_evaluators(run_uuid: str) -> set[str]:
+    return {s["evaluator_uuid"] for s in db.get_trace_eval_scores(run_uuid)}
+
+
+def test_an_evaluator_left_out_of_one_trace_does_not_hold_that_run_open():
+    org = _org()
+    agent = _agent(org)
+    nurse, nurse_version = _nurse_evaluator(org, agent)
+    polite, polite_version = _evaluator(org, name="Polite")
+    pins = [(nurse, nurse_version), (polite, polite_version)]
+    full = _run(org, agent, _trace(org, agent, metadata=_EXPERT_ANSWER), pins, available_at=1)
+    partial = _run(org, agent, _trace(org, agent), pins, available_at=2)
+
+    def results(dataset):
+        return [
+            _judged(
+                row["test_case"]["id"],
+                {
+                    ref["name"]: {"match": True}
+                    for ref in row["test_case"]["evaluation"]["criteria"]
+                },
+            )
+            for row in dataset
+        ]
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_invoker(results))
+
+    assert _status(full) == RunStatus.COMPLETED.value
+    assert _scored_evaluators(full) == {nurse, polite}
+    assert _status(partial) == RunStatus.COMPLETED.value
+    assert _scored_evaluators(partial) == {polite}
+
+
+def test_a_run_with_every_evaluator_left_out_is_skipped_and_sends_no_row():
+    org = _org()
+    agent = _agent(org)
+    pins = [_nurse_evaluator(org, agent)]
+    filled = _run(org, agent, _trace(org, agent, metadata=_EXPERT_ANSWER), pins, available_at=1)
+    empty = _run(org, agent, _trace(org, agent), pins, available_at=2)
+
+    invoke = _invoker(lambda ds: [_judged(filled, {"Matches nurse": {"match": True}})])
+    ts.claim_and_score_batch(now=_at(1000), invoke=invoke)
+
+    assert [row["test_case"]["id"] for row in invoke.captured["dataset"]] == [filled]
+    assert _status(filled) == RunStatus.COMPLETED.value
+    settled = db.get_trace_eval_run(empty)
+    assert settled["status"] == RunStatus.SKIPPED.value
+    assert settled["error"] == "missing_trace_values"
+
+
+def test_a_retry_skipped_early_drops_what_an_earlier_attempt_recorded(monkeypatch):
+    monkeypatch.setattr(ts, "utc_now", lambda: _at(1000))
+    org = _org()
+    agent = _agent(org)
+    nurse = _nurse_evaluator(org, agent)
+    polite = _evaluator(org, name="Polite")
+    run = _run(org, agent, _trace(org, agent), [nurse, polite], available_at=1)
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_invoker([], error="judge down"))
+    recorded = json.loads(db.get_trace_eval_run(run)["missing_values"])
+    assert [entry["variable"] for entry in recorded] == ["nurse_reply"]
+
+    for evaluator_uuid, _version in (nurse, polite):
+        db.remove_evaluator_from_agent(agent["uuid"], evaluator_uuid)
+    ts.claim_and_score_batch(now=_at(100_000), invoke=_invoker([]))
+
+    settled = db.get_trace_eval_run(run)
+    assert (settled["status"], settled["missing_values"]) == (RunStatus.SKIPPED.value, None)
+
+
+def test_a_reclaim_clears_the_unconfigured_evaluators_an_earlier_attempt_recorded(monkeypatch):
+    monkeypatch.setattr(ts, "utc_now", lambda: _at(1000))
+    org = _org()
+    agent = _agent(org)
+    polite = _evaluator(org, name="Polite")
+    unmapped = db.create_evaluator(
+        name="Unmapped", evaluator_type="llm", org_uuid=org,
+        owner_user_id=str(uuid.uuid4()), output_type="binary",
+    )
+    version = db.create_evaluator_version(
+        unmapped, "openai/gpt-4.1", "Compare {{nurse_reply}}.",
+        variables=[{"name": "nurse_reply"}],
+    )
+    db.set_evaluator_live_version(unmapped, version["uuid"])
+    run = _run(org, agent, _trace(org, agent), [polite, (unmapped, version["uuid"])], available_at=1)
+
+    ts.claim_and_score_batch(now=_at(1000), invoke=_invoker([], error="judge down"))
+    assert json.loads(db.get_trace_eval_run(run)["unconfigured_evaluators"]) == [unmapped]
+
+    assert [row["uuid"] for row in _claim(now=_at(100_000))] == [run]
+    assert db.get_trace_eval_run(run)["unconfigured_evaluators"] is None
+
+
+def test_a_batch_with_every_run_skipped_never_calls_the_cli():
+    org = _org()
+    agent = _agent(org)
+    pins = [_nurse_evaluator(org, agent)]
+    tool_only = _run(
+        org,
+        agent,
+        _trace(org, agent, output={"tool_calls": [{"tool": "t"}]}, metadata=_EXPERT_ANSWER),
+        pins,
+        available_at=1,
+    )
+    no_value = _run(org, agent, _trace(org, agent), pins, available_at=2)
+
+    invoke = _invoker([])
+    ts.claim_and_score_batch(now=_at(1000), invoke=invoke)
+
+    assert invoke.captured == {}
+    assert db.get_trace_eval_run(tool_only)["error"] == "no_tool_call_evaluator"
+    assert db.get_trace_eval_run(no_value)["error"] == "missing_trace_values"
 
 
 def test_results_map_by_id_so_a_reordered_file_still_lands():
@@ -860,7 +1150,7 @@ class _FakePopen:
         self.returncode = -9
 
 
-def _patch_popen(monkeypatch, proc, *, results=None, stderr=""):
+def _patch_popen(monkeypatch, proc, *, results=None, stderr="", stdout=""):
     def fake_popen(cmd, **kwargs):
         proc.args = cmd
         proc.kwargs = kwargs
@@ -869,6 +1159,8 @@ def _patch_popen(monkeypatch, proc, *, results=None, stderr=""):
             (output_dir / "results.json").write_text(json.dumps(results))
         if stderr:
             (output_dir / "stderr.log").write_text(stderr)
+        if stdout:
+            (output_dir / "stdout.log").write_text(stdout)
         return proc
 
     monkeypatch.setattr(ts.subprocess, "Popen", fake_popen)
@@ -949,18 +1241,141 @@ def test_the_temp_dir_is_kept_while_the_child_is_still_running(monkeypatch):
 
 
 
-def test_unreadable_stderr_does_not_mask_the_exit_code(monkeypatch):
+def test_unreadable_logs_do_not_mask_the_exit_code(monkeypatch):
     _patch_popen(monkeypatch, _FakePopen(returncode=4), results=[])
     original = Path.read_text
 
     def flaky(self, *args, **kwargs):
-        if self.name == "stderr.log":
+        if self.name in ("stderr.log", "stdout.log"):
             raise OSError("gone")
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", flaky)
 
-    assert "exited 4" in ts.invoke_eval_only_cli({"evaluators": []}, []).error
+    assert ts.invoke_eval_only_cli({"evaluators": []}, []).error == (
+        "calibrate-agent exited with code 4"
+    )
+
+
+def test_a_nonzero_exit_with_empty_stderr_reports_calibrates_own_line(monkeypatch):
+    _patch_popen(
+        monkeypatch,
+        _FakePopen(returncode=1),
+        results=[],
+        stdout="loading\n\x1b[91m❌ config is missing evaluators\x1b[0m\nbye\n",
+    )
+
+    result = ts.invoke_eval_only_cli({"evaluators": []}, [])
+
+    assert result.error == "❌ config is missing evaluators"
+
+
+# How calibrate writes a row whose judge could not be reached.
+_CREDITS_ERROR = (
+    "Error code: 402 - {'error': {'message': \"This request's maximum cost "
+    "exceeds your available credits\", 'code': 402}}"
+)
+
+
+def _errored(run_uuid: str, reasoning: str) -> dict:
+    return {
+        "test_case_id": run_uuid,
+        "output": {"response": None, "tool_calls": []},
+        "metrics": {"passed": False, "reasoning": reasoning},
+        "error": True,
+    }
+
+
+_RETRIED_REASONING = (
+    "<failed_attempts>\n\n<generation number=\"1\">\n<exception>\n    "
+    f"{_CREDITS_ERROR}\n</exception>\n<completion>\n    None\n</completion>\n"
+    "</generation>\n\n</failed_attempts>\n\n<last_exception>\n    "
+    f"{_CREDITS_ERROR}\n</last_exception>"
+)
+
+
+def test_a_run_the_judge_could_not_reach_keeps_the_providers_error():
+    org = _org()
+    agent = _agent(org)
+    evaluator_uuid, version_uuid = _evaluator(org, name="Correctness")
+    failed = _run(org, agent, _trace(org, agent), [(evaluator_uuid, version_uuid)])
+    other = _run(org, agent, _trace(org, agent), [(evaluator_uuid, version_uuid)])
+
+    ts.claim_and_score_batch(
+        now=_at(1000),
+        invoke=_invoker(
+            [_errored(failed, _RETRIED_REASONING)],
+            returncode=1,
+            error="❌ 1/2 test cases could not be run",
+        ),
+        rng=random.Random(1),
+    )
+
+    assert db.get_trace_eval_run(failed)["error"] == _CREDITS_ERROR
+    assert db.get_trace_eval_run(other)["error"] == "❌ 1/2 test cases could not be run"
+
+
+def test_a_run_failing_at_the_ceiling_stores_the_providers_error():
+    org = _org()
+    agent = _agent(org)
+    run = _run(
+        org, agent, _trace(org, agent), [_evaluator(org)],
+        attempts=ts.MAX_ATTEMPTS - 1,
+    )
+
+    ts.claim_and_score_batch(
+        now=_at(1000), invoke=_invoker([_errored(run, _RETRIED_REASONING)])
+    )
+
+    row = db.get_trace_eval_run(run)
+    assert row["status"] == RunStatus.FAILED.value
+    assert row["error"] == _CREDITS_ERROR
+
+
+def test_errored_row_reason_reads_only_rows_calibrate_marked_errored():
+    assert ts.errored_row_reason(None) is None
+    assert ts.errored_row_reason({"metrics": {"reasoning": "fine"}}) is None
+    assert ts.errored_row_reason({"error": True, "metrics": "x"}) is None
+    assert ts.errored_row_reason({"error": True, "metrics": {}}) is None
+    assert (
+        ts.errored_row_reason(
+            {
+                "error": True,
+                "metrics": {
+                    "reasoning": "<last_exception>\n    Request timed out.\n</last_exception>"
+                },
+            }
+        )
+        == "Request timed out."
+    )
+
+
+def test_errored_row_reason_keeps_a_judge_parse_error_and_drops_the_docs_link():
+    import pydantic
+
+    class Verdict(pydantic.BaseModel):
+        match: bool
+
+    try:
+        Verdict.model_validate_json("not json")
+    except pydantic.ValidationError as exc:
+        message = str(exc)
+    reasoning = (
+        f"<failed_attempts>\n<exception>\n    first try\n</exception>\n"
+        f"</failed_attempts>\n\n<last_exception>\n    {message}\n</last_exception>"
+    )
+
+    reason = ts.errored_row_reason({"error": True, "metrics": {"reasoning": reasoning}})
+
+    assert reason.startswith("1 validation error for Verdict Invalid JSON:")
+    assert "first try" not in reason
+    assert "errors.pydantic.dev" not in reason
+    assert (
+        ts.errored_row_reason(
+            {"error": True, "metrics": {"reasoning": "Agent request timed out (60s)"}}
+        )
+        == "Agent request timed out (60s)"
+    )
 
 
 # --- driver -----------------------------------------------------------------

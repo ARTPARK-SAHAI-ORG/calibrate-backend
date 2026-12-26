@@ -8,7 +8,7 @@ Replaces the legacy `metrics` router. Adds:
  - API-key-authenticated invocation endpoint
 """
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pagination import (
@@ -28,16 +28,26 @@ _EvaluatorDetailProjection = make_projection_params(
         "versions[].variables",
     ]
 )
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 
 from auth_utils import get_current_org, get_current_user_id, get_org_jwt_or_api_key, OrgContext
 from db import (
+    ensure_tool_call_evaluator_on_tasks,
     DEFAULT_PROMPTS_BY_PURPOSE,
     TOOL_CALL_EVALUATOR_SLUG,
     create_evaluator,
     name_uniqueness_guard,
     create_evaluator_version,
     delete_evaluator,
+    delete_evaluators,
     duplicate_evaluator,
     evaluator_name_exists,
     get_all_evaluators,
@@ -48,10 +58,14 @@ from db import (
     soft_delete_evaluator_version,
     set_evaluator_live_version,
     update_evaluator,
+    update_evaluator_version_output_config,
 )
 from shared_enums import EvaluatorType
 from utils import (
     DataTypeLiteral,
+    EvaluatorUuid,
+    is_tool_call_evaluator,
+    NonBlankStr,
     EVALUATOR_TYPE_DESCRIPTION,
     DATA_TYPE_DESCRIPTION,
     OUTPUT_TYPE_DESCRIPTION,
@@ -108,6 +122,11 @@ _JUDGE_MODEL_DESCRIPTION = (
     "`openai/gpt-4.1` or `anthropic/claude-sonnet-4`"
 )
 
+_SCALE_COLOR_DESCRIPTION = (
+    "Color to show for this row, one of `red`, `amber`, `green`, `blue`, `purple`, "
+    "`pink` or `grey`. Omit for the default"
+)
+
 # The rubric is optional for binary (custom pass/fail labels) and required for
 # rating, so the same wording is reused on request and response output_config.
 _RUBRIC_DESCRIPTION = (
@@ -134,7 +153,7 @@ class OutputScaleEntry(BaseModel):
         None,
         description="Rubric text for this row, added to the judge prompt. Omit to leave this row undescribed",
     )
-    color: Optional[str] = Field(None, description="Color to show for this row. Omit for the default")
+    color: Optional[str] = Field(None, description=_SCALE_COLOR_DESCRIPTION)
 
 
 class OutputConfig(BaseModel):
@@ -153,8 +172,8 @@ class VariableSpec(BaseModel):
 class EvaluatorVersionCreate(BaseModel):
     """One version of an evaluator: its judge prompt, model, variables, and rubric."""
 
-    judge_model: str = Field(description=_JUDGE_MODEL_DESCRIPTION)
-    system_prompt: str = Field(description="Judge system prompt. May contain `{{variable}}` placeholders")
+    judge_model: NonBlankStr = Field(description=_JUDGE_MODEL_DESCRIPTION)
+    system_prompt: NonBlankStr = Field(description="Judge system prompt. May contain `{{variable}}` placeholders")
     output_config: Optional[OutputConfig] = Field(
         None,
         description=_RUBRIC_DESCRIPTION,
@@ -246,6 +265,21 @@ class EvaluatorDuplicateRequest(BaseModel):
     def _validate_name(self):
         _reject_reserved_evaluator_name(self.name)
         return self
+
+
+class EvaluatorBulkDeleteRequest(BaseModel):
+    evaluator_ids: List[EvaluatorUuid] = Field(
+        description="The evaluators to delete. If any of them cannot be deleted, none are",
+        examples=[["f47ac10b-58cc-4372-a567-0e02b2c3d479"]],
+    )
+
+
+class EvaluatorBulkDeleteResponse(BaseModel):
+    deleted_count: int = Field(description="Number of evaluators deleted")
+    message: str = Field(
+        description="Confirmation that the evaluators were deleted",
+        examples=["Deleted 2 evaluator(s)"],
+    )
 
 
 class EvaluatorVersionResponse(BaseModel):
@@ -346,6 +380,12 @@ class EvaluatorResponse(EvaluatorResponseBase):
     )
 
 
+class AgentEvaluatorResponse(EvaluatorResponse):
+    trace_variables: Dict[str, str] = Field(
+        description="Which part of a trace fills each variable of the evaluator when it scores an agent's traces",
+    )
+
+
 class EvaluatorDetailResponse(EvaluatorResponseBase):
     # Detail shape: `versions[]` is the full history; `live_version_index`
     # is the direct array position of the live version (None when the
@@ -399,6 +439,19 @@ class SetLiveVersionRequest(BaseModel):
     )
 
 
+class ScaleDisplayRow(BaseModel):
+    value: Union[StrictBool, StrictInt, StrictFloat, StrictStr] = Field(
+        description="The value of an existing row on the version's scale"
+    )
+    color: Optional[str] = Field(None, description=_SCALE_COLOR_DESCRIPTION)
+
+
+class ScaleDisplayRequest(BaseModel):
+    scale: List[ScaleDisplayRow] = Field(
+        description="Every row of the version's scale, in the order to show them"
+    )
+
+
 # ============ Helpers ============
 
 
@@ -430,6 +483,16 @@ def _visible_or_404(
         raise HTTPException(status_code=404, detail="Evaluator not found")
     if evaluator.get("org_uuid") is not None and evaluator["org_uuid"] != org_uuid:
         raise HTTPException(status_code=404, detail="Evaluator not found")
+    return evaluator
+
+
+def _deletable_or_error(evaluator_uuid: str, org_uuid: str) -> Dict[str, Any]:
+    evaluator = _visible_or_404(get_evaluator(evaluator_uuid), org_uuid)
+    _owner_check(evaluator, org_uuid)
+    if _is_protected(evaluator):
+        raise HTTPException(
+            status_code=403, detail="This evaluator cannot be deleted"
+        )
     return evaluator
 
 
@@ -547,7 +610,7 @@ def build_evaluator_page(
         [e["live_version_id"] for e in page if e.get("live_version_id")]
     )
     return page_envelope(
-        [_evaluator_response(e, version_by_id=version_by_id) for e in page],
+        [_evaluator_response(e, version_by_id) for e in page],
         total,
         pagination,
     )
@@ -599,7 +662,7 @@ class DefaultPromptResponse(BaseModel):
  create-evaluator form. The `name` field is null for `purpose=conversation` because there's
  no built-in default conversation evaluator. The prompt is just a template."""
 
-    purpose: Literal["llm", "llm-general", "stt", "tts", "conversation"] = Field(
+    purpose: EvaluatorType = Field(
         description="Evaluation purpose this default prompt targets"
     )
     name: Optional[str] = Field(
@@ -617,14 +680,12 @@ class DefaultPromptResponse(BaseModel):
 
 @router.get("/default-prompt", response_model=DefaultPromptResponse, summary="Get default prompt")
 def get_default_prompt(
-    purpose: Literal["llm", "llm-general", "stt", "tts", "conversation"] = Query(
-        description="Evaluation purpose whose canonical default prompt + config to return"
+    purpose: EvaluatorType = Query(
+        description="Evaluation purpose whose canonical default prompt and config to return"
     ),
     _user_id: str = Depends(get_current_user_id),
 ):
     """Get the canonical default prompt and suggested config for prefilling the create-evaluator form"""
-    if purpose not in DEFAULT_PROMPTS_BY_PURPOSE:
-        raise HTTPException(status_code=404, detail=f"Unknown purpose: {purpose}")
     p = DEFAULT_PROMPTS_BY_PURPOSE[purpose]
     return DefaultPromptResponse(
         purpose=purpose,
@@ -737,6 +798,8 @@ def update_evaluator_endpoint(
         raise HTTPException(status_code=400, detail=str(e))
     if not updated:
         raise HTTPException(status_code=400, detail="No fields to update")
+    if payload.evaluator_type is not None and is_tool_call_evaluator(existing):
+        ensure_tool_call_evaluator_on_tasks(ctx.org_uuid)
     return _evaluator_response(get_evaluator(evaluator_uuid))
 
 
@@ -749,15 +812,36 @@ def delete_evaluator_endpoint(
     ctx: OrgContext = Depends(get_current_org),
 ):
     """Delete an evaluator you created"""
-    existing = _visible_or_404(get_evaluator(evaluator_uuid), ctx.org_uuid)
-    _owner_check(existing, ctx.org_uuid)
-    if _is_protected(existing):
-        raise HTTPException(
-            status_code=403, detail="This evaluator cannot be deleted"
-        )
+    existing = _deletable_or_error(evaluator_uuid, ctx.org_uuid)
     if not delete_evaluator(evaluator_uuid):
         raise HTTPException(status_code=404, detail="Evaluator not found")
+    if is_tool_call_evaluator(existing):
+        ensure_tool_call_evaluator_on_tasks(ctx.org_uuid)
     return {"message": "Evaluator deleted"}
+
+
+@router.post(
+    "/bulk-delete",
+    response_model=EvaluatorBulkDeleteResponse,
+    summary="Bulk delete evaluators",
+)
+def bulk_delete_evaluators_endpoint(
+    payload: EvaluatorBulkDeleteRequest, ctx: OrgContext = Depends(get_current_org)
+):
+    """Delete several evaluators you created, or none if any cannot be deleted"""
+    if not payload.evaluator_ids:
+        raise HTTPException(status_code=400, detail="evaluator_ids must not be empty")
+    evaluators = [
+        _deletable_or_error(evaluator_uuid, ctx.org_uuid)
+        for evaluator_uuid in dict.fromkeys(payload.evaluator_ids)
+    ]
+    deleted_count = delete_evaluators([e["uuid"] for e in evaluators])
+    if any(is_tool_call_evaluator(e) for e in evaluators):
+        ensure_tool_call_evaluator_on_tasks(ctx.org_uuid)
+    return EvaluatorBulkDeleteResponse(
+        deleted_count=deleted_count,
+        message=f"Deleted {deleted_count} evaluator(s)",
+    )
 
 
 @router.post("/{evaluator_uuid}/duplicate", response_model=EvaluatorCreateResponse, summary="Duplicate evaluator")
@@ -886,3 +970,48 @@ def mark_live(
     return {"message": "Live version updated"}
 
 
+@router.put("/{evaluator_uuid}/versions/{version_uuid}/scale-display", response_model=EvaluatorVersionResponse, summary="Update scale display")
+def update_scale_display(
+    payload: ScaleDisplayRequest,
+    evaluator_uuid: str = Path(
+        description="Evaluator the version belongs to",
+        examples=["f47ac10b-58cc-4372-a567-0e02b2c3d479"],
+    ),
+    version_uuid: str = Path(
+        description="Version whose scale to update",
+        examples=[_EXAMPLE_VERSION_UUID],
+    ),
+    ctx: OrgContext = Depends(get_current_org),
+):
+    """Change the order and colors of a version's scale rows without creating a new version"""
+    existing = _visible_or_404(get_evaluator(evaluator_uuid), ctx.org_uuid)
+    _owner_check(existing, ctx.org_uuid)
+    version = next(
+        (v for v in get_evaluator_versions(evaluator_uuid) if v["uuid"] == version_uuid),
+        None,
+    )
+    if not version:
+        raise HTTPException(status_code=404, detail="Version not found")
+    output_type = existing.get("output_type", "binary")
+    config = _version_dict(version, output_type)["output_config"] or {}
+    remaining = list(config.get("scale") or [])
+    scale = []
+    for row in payload.scale:
+        entry = next((e for e in remaining if e.get("value") == row.value), None)
+        if entry is None:
+            break
+        remaining.remove(entry)
+        entry = {k: v for k, v in entry.items() if k != "color"}
+        if row.color:
+            entry["color"] = row.color
+        scale.append(entry)
+    if remaining or not scale or len(scale) != len(payload.scale):
+        raise HTTPException(
+            status_code=400,
+            detail="List every row of the version's scale exactly once",
+        )
+    config = {**config, "scale": scale}
+    update_evaluator_version_output_config(version_uuid, config)
+    return EvaluatorVersionResponse(
+        **_version_dict({**version, "output_config": config}, output_type)
+    )

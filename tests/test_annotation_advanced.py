@@ -45,6 +45,15 @@ def _signup(client):
     }
 
 
+def _binary_llm_ev(client, h):
+    evaluators = client.get("/evaluators", headers=h).json()["items"]
+    return next(
+        e
+        for e in evaluators
+        if e.get("evaluator_type") == "llm" and e["output_type"] == "binary"
+    )
+
+
 def _llm_ev(client, h):
     evs = client.get("/evaluators", headers=h).json()["items"]
     return next(e for e in evs if e.get("evaluator_type") == "llm")
@@ -182,7 +191,7 @@ def test_bulk_items_with_annotations_validation(client):
 def test_bulk_items_with_annotations_happy(client):
     auth = _signup(client)
     h = auth["headers"]
-    llm_ev = _llm_ev(client, h)
+    llm_ev = _binary_llm_ev(client, h)
     task_uuid = _create_task(client, h, llm_ev)
     annotator = _create_annotator(client, h)
 
@@ -214,7 +223,7 @@ def test_bulk_items_partial_annotations(client):
     """One item fully annotated, one without → job moves to in_progress (not completed)."""
     auth = _signup(client)
     h = auth["headers"]
-    llm_ev = _llm_ev(client, h)
+    llm_ev = _binary_llm_ev(client, h)
     task_uuid = _create_task(client, h, llm_ev)
     annotator = _create_annotator(client, h)
 

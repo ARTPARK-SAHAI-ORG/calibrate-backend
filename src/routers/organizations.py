@@ -20,7 +20,7 @@ from mailer import (
     frontend_url,
     send_email,
 )
-from utils import MemberRoleLiteral
+from utils import MemberRoleLiteral, ReasoningMode
 from routers.org_limits import ensure_daily_message_limit_allowed
 from db import (
     TALK_TO_AGENT_KEY,
@@ -76,6 +76,26 @@ class TalkToAgentSettings(BaseModel):
     )
 
 
+_COMMENTS_ENABLED_DESCRIPTION = (
+    "Whether the labelling form lets the annotator leave a comment on each item"
+)
+_SHOW_RATING_SCORES_DESCRIPTION = (
+    "Whether the labelling form shows the score beside the name of each option "
+    "on rating evaluators"
+)
+_REASONING_MODE_DESCRIPTION = (
+    "How the labelling form treats the reasoning box on each judgement. "
+    "`optional` shows it, `required` shows it and asks the annotator to fill it "
+    "in, `hidden` leaves it out"
+)
+
+
+class LabellingJobsSettings(BaseModel):
+    comments_enabled: bool = Field(description=_COMMENTS_ENABLED_DESCRIPTION)
+    show_rating_scores: bool = Field(description=_SHOW_RATING_SCORES_DESCRIPTION)
+    reasoning_mode: ReasoningMode = Field(description=_REASONING_MODE_DESCRIPTION)
+
+
 class OrganizationSettings(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
@@ -84,6 +104,9 @@ class OrganizationSettings(BaseModel):
     )
     talk_to_agent: TalkToAgentSettings = Field(
         description="How this workspace's agent chat links are limited"
+    )
+    labelling_jobs: LabellingJobsSettings = Field(
+        description="What a new labelling job uses for each setting it is not given"
     )
 
 
@@ -110,6 +133,23 @@ class TalkToAgentSettingsUpdate(BaseModel):
     )
 
 
+class LabellingJobsSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comments_enabled: bool = Field(
+        None,
+        description=f"{_COMMENTS_ENABLED_DESCRIPTION}. Omit to leave it as it is",
+    )
+    show_rating_scores: bool = Field(
+        None,
+        description=f"{_SHOW_RATING_SCORES_DESCRIPTION}. Omit to leave it as it is",
+    )
+    reasoning_mode: ReasoningMode = Field(
+        None,
+        description=f"{_REASONING_MODE_DESCRIPTION}. Omit to leave it as it is",
+    )
+
+
 class OrganizationSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", protected_namespaces=())
 
@@ -120,6 +160,10 @@ class OrganizationSettingsUpdate(BaseModel):
     talk_to_agent: Optional[TalkToAgentSettingsUpdate] = Field(
         None,
         description="How this workspace's agent chat links are limited. Omit to leave the whole section as it is",
+    )
+    labelling_jobs: Optional[LabellingJobsSettingsUpdate] = Field(
+        None,
+        description="What a new labelling job uses for each setting it is not given. Omit to leave the whole section as it is",
     )
 
 

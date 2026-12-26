@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from unittest.mock import patch
 
@@ -272,6 +273,15 @@ def test_ingest_rejects_oversized_payloads(client):
         agent_id, _mid(), metadata=[{"key": "k", "value": "v"}] * 101
     )
     assert client.post("/traces", json=too_much_metadata, headers=h).status_code == 422
+
+    longest_value = _payload(
+        agent_id, _mid(), metadata=[{"key": "expert_answer", "value": "x" * 50_000}]
+    )
+    assert client.post("/traces", json=longest_value, headers=h).status_code == 200
+    too_long_value = _payload(
+        agent_id, _mid(), metadata=[{"key": "expert_answer", "value": "x" * 50_001}]
+    )
+    assert client.post("/traces", json=too_long_value, headers=h).status_code == 422
 
 
 def test_ingest_cap_returns_429(client, monkeypatch):
@@ -1131,16 +1141,78 @@ def test_convert_tool_call_with_accept_any_arguments(client):
     assert call["arguments"] == {"child_age_weeks": 14}
 
 
-def test_convert_names_a_trace_without_a_message_id_by_its_uuid(client):
+def test_convert_names_a_trace_without_a_message_id_by_its_last_user_message(client):
     h, agent_id = _signup_with_agent(client)
-    body = _payload(agent_id, _mid())
-    del body["message_id"]
-    trace = _post_trace(client, h, body)
+    long_text = "word " * 20
 
-    res = _convert(client, h, trace_ids=[trace["uuid"]], type="tool_call")
+    def trace_with(user_text):
+        turns = [{"role": "system", "content": "You are a vaccination assistant."}]
+        if user_text is not None:
+            turns.append({"role": "user", "content": user_text})
+        body = _payload(agent_id, _mid(), input=turns)
+        del body["message_id"]
+        return _post_trace(client, h, body)
+
+    traces = [
+        trace_with("  When is the next dose?  "),
+        trace_with("When is the next dose?"),
+        trace_with(long_text),
+        trace_with(None),
+    ]
+    res = _convert(client, h, trace_ids=[t["uuid"] for t in traces], type="tool_call")
     assert res.status_code == 200, res.text
-    created = client.get(f"/tests/{res.json()['test_uuids'][0]}", headers=h).json()
-    assert created["name"] == trace["uuid"]
+    names = [
+        client.get(f"/tests/{test_uuid}", headers=h).json()["name"]
+        for test_uuid in res.json()["test_uuids"]
+    ]
+    assert names == [
+        "When is the next dose?",
+        "When is the next dose? (2)",
+        long_text[:60].rstrip() + "…",
+        traces[3]["uuid"],
+    ]
+
+
+def test_convert_uses_the_name_given_for_one_trace(client):
+    h, agent_id = _signup_with_agent(client)
+    traces = [_post_trace(client, h, _payload(agent_id, _mid())) for _ in range(2)]
+    one = [traces[0]["uuid"]]
+
+    # The same trace listed twice is still one trace.
+    res = _convert(client, h, trace_ids=one * 2, type="tool_call", name="  Skipped rotavirus  ")
+    assert res.status_code == 200, res.text
+    test_uuid = res.json()["test_uuids"][0]
+    assert client.get(f"/tests/{test_uuid}", headers=h).json()["name"] == "Skipped rotavirus"
+
+    # Converting it again keeps the given name, made unique like any other.
+    res = _convert(client, h, trace_ids=one, type="tool_call", name="Skipped rotavirus")
+    test_uuid = res.json()["test_uuids"][0]
+    assert client.get(f"/tests/{test_uuid}", headers=h).json()["name"] == "Skipped rotavirus (2)"
+
+    evaluator = _create_evaluator(client, h, "llm")
+    res = _convert(
+        client, h, trace_ids=one, type="response", evaluators=[evaluator["uuid"]], name="A reply"
+    )
+    assert res.status_code == 200, res.text
+    test_uuid = res.json()["test_uuids"][0]
+    assert client.get(f"/tests/{test_uuid}", headers=h).json()["name"] == "A reply"
+
+    for body in (
+        {"trace_ids": [t["uuid"] for t in traces], "name": "x"},
+        {"trace_ids": one, "name": "   "},
+        {"select_all": True, "agent_id": agent_id, "name": "x"},
+    ):
+        res = _convert(client, h, type="tool_call", **body)
+        assert res.status_code == 400, res.text
+        assert "exactly one trace" in res.json()["detail"]
+
+
+def test_test_name_for_a_general_trace_is_its_prompt():
+    from routers.traces import _test_name_for_trace
+
+    trace = {"message_id": None, "uuid": "u-1", "input": " Summarize it. "}
+    assert _test_name_for_trace(trace) == "Summarize it."
+    assert _test_name_for_trace({**trace, "input": "  "}) == "u-1"
 
 
 def test_convert_suffixes_colliding_test_names(client):
@@ -1190,9 +1262,10 @@ def test_convert_response_requires_evaluators(client):
     assert client.get("/tests", headers=h).json()["total"] == 0
 
 
-def test_convert_rejects_an_evaluator_with_variables(client):
+def test_convert_rejects_an_evaluator_whose_variables_are_not_chosen_on_the_agent(client):
     h, agent_id = _signup_with_agent(client)
-    evaluator = _create_evaluator(
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["criteria"])
+    unlinked = _create_evaluator(
         client, h, variables=[{"name": "criteria", "description": "What to judge"}]
     )
     trace = _post_trace(client, h, _payload(agent_id, _mid()))
@@ -1202,17 +1275,216 @@ def test_convert_rejects_an_evaluator_with_variables(client):
         h,
         trace_ids=[trace["uuid"]],
         type="response",
-        evaluators=[evaluator["uuid"]],
+        evaluators=[unmapped, unlinked["uuid"]],
     )
     assert res.status_code == 400, res.text
     detail = res.json()["detail"]
     assert set(detail) == {"error", "evaluators"}
-    assert len(detail["evaluators"]) == 1
-    message = detail["evaluators"][0]
-    # The parenthesised list names the actual variable, and the static tail
-    # also contains the word "criteria", so match the parenthesised form.
-    assert evaluator["name"] in message and "(criteria)" in message
+    not_chosen, not_linked = detail["evaluators"]
+    assert _ev_name(client, h, unmapped) in not_chosen
+    assert not_chosen.endswith("for: criteria.")
+    assert unlinked["name"] in not_linked and "is not linked" in not_linked
     assert client.get("/tests", headers=h).json()["total"] == 0
+
+
+def _variable_values_by_test(test_uuids):
+    from db import get_evaluators_for_test
+
+    return [
+        {ev["uuid"]: ev.get("variable_values") for ev in get_evaluators_for_test(t)}
+        for t in test_uuids
+    ]
+
+
+def _two_traces_with_mapped_evaluator(client, h, agent_id, second_metadata):
+    mapped = _mapped_evaluator(
+        client, h, agent_id, {"nurse": "metadata.expert", "why": "feedback.comment"}
+    )
+    plain = _create_evaluator(client, h)["uuid"]
+    first = _post_trace(
+        client,
+        h,
+        _payload(
+            agent_id,
+            _mid(),
+            metadata=[{"key": "expert", "value": "Week 14"}],
+            feedback=_INCORRECT,
+        ),
+    )
+    second = _post_trace(
+        client,
+        h,
+        _payload(agent_id, _mid(), metadata=second_metadata, feedback=_INCORRECT),
+    )
+    return mapped, plain, first["uuid"], second["uuid"]
+
+
+def test_convert_stores_the_values_each_trace_holds(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped, plain, first, second = _two_traces_with_mapped_evaluator(
+        client, h, agent_id, [{"key": "expert", "value": "Week 10"}]
+    )
+
+    res = _convert(
+        client, h, trace_ids=[first, second], type="response", evaluators=[mapped, plain]
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["warnings"] is None
+    assert _variable_values_by_test(res.json()["test_uuids"]) == [
+        {mapped: {"nurse": "Week 14", "why": "Wrong date"}, plain: None},
+        {mapped: {"nurse": "Week 10", "why": "Wrong date"}, plain: None},
+    ]
+
+
+def test_convert_pins_a_fixed_value_on_every_test(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "fixed:Week 14"})
+    traces = [_post_trace(client, h, _payload(agent_id, _mid()))["uuid"] for _ in range(2)]
+
+    res = _convert(client, h, trace_ids=traces, type="response", evaluators=[mapped])
+    assert res.status_code == 200, res.text
+    assert _variable_values_by_test(res.json()["test_uuids"]) == [
+        {mapped: {"nurse": "Week 14"}}
+    ] * 2
+
+
+def test_convert_with_select_all_stores_the_values(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped, _, first, second = _two_traces_with_mapped_evaluator(
+        client, h, agent_id, [{"key": "expert", "value": "Week 10"}]
+    )
+
+    res = _convert(
+        client, h, select_all=True, agent_id=agent_id, type="response", evaluators=[mapped]
+    )
+    assert res.status_code == 200, res.text
+    values = sorted(
+        v[mapped]["nurse"] for v in _variable_values_by_test(res.json()["test_uuids"])
+    )
+    assert values == ["Week 10", "Week 14"]
+
+
+def test_convert_refuses_a_trace_missing_a_value_and_names_it(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped, plain, first, second = _two_traces_with_mapped_evaluator(
+        client, h, agent_id, []
+    )
+
+    res = _convert(
+        client, h, trace_ids=[first, second], type="response", evaluators=[mapped, plain]
+    )
+    assert res.status_code == 400, res.text
+    detail = res.json()["detail"]
+    assert set(detail) == {"error", "missing"}
+    assert detail["missing"] == [
+        {
+            "trace_id": second,
+            "evaluator_id": mapped,
+            "evaluator_name": _ev_name(client, h, mapped),
+            "variable": "nurse",
+            "source": "metadata.expert",
+        }
+    ]
+    assert client.get("/tests", headers=h).json()["total"] == 0
+
+
+def test_convert_skip_missing_values_leaves_the_evaluator_off_only_those_tests(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped, plain, first, second = _two_traces_with_mapped_evaluator(
+        client, h, agent_id, []
+    )
+
+    res = _convert(
+        client,
+        h,
+        trace_ids=[first, second],
+        type="response",
+        evaluators=[mapped, plain],
+        skip_missing_values=True,
+    )
+    assert res.status_code == 200, res.text
+    assert _variable_values_by_test(res.json()["test_uuids"]) == [
+        {mapped: {"nurse": "Week 14", "why": "Wrong date"}, plain: None},
+        {plain: None},
+    ]
+    body = res.json()
+    # The caller asked to leave it off, so it is reported apart from warnings.
+    assert body["warnings"] is None
+    assert body["evaluators_left_off"] == [
+        {
+            "evaluator_id": mapped,
+            "evaluator_name": _ev_name(client, h, mapped),
+            "test_uuids": [body["test_uuids"][1]],
+        }
+    ]
+
+
+def test_convert_skip_missing_values_leaves_out_a_trace_left_with_no_evaluator(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped, _, first, second = _two_traces_with_mapped_evaluator(
+        client, h, agent_id, []
+    )
+    second_name = client.get(f"/traces/{second}", headers=h).json()["message_id"]
+
+    res = _convert(
+        client,
+        h,
+        trace_ids=[first, second],
+        type="response",
+        evaluators=[mapped],
+        skip_missing_values=True,
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["created"] == 1
+    assert _variable_values_by_test(res.json()["test_uuids"]) == [
+        {mapped: {"nurse": "Week 14", "why": "Wrong date"}},
+    ]
+    (warning,) = res.json()["warnings"]
+    assert warning.startswith("1 of the 2 traces was left out, because it holds") and second_name in warning
+    assert client.get("/tests", headers=h).json()["total"] == 1
+
+
+def test_convert_skip_missing_values_refuses_when_every_trace_is_left_out(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+
+    res = _convert(
+        client,
+        h,
+        trace_ids=[trace["uuid"]],
+        type="response",
+        evaluators=[mapped],
+        skip_missing_values=True,
+    )
+    assert res.status_code == 400, res.text
+    assert res.json()["detail"] == ("No test was added, because no trace holds a value for the variables of any chosen evaluator.")
+    assert client.get("/tests", headers=h).json()["total"] == 0
+
+
+def test_convert_with_variables_skips_a_trace_whose_agent_is_gone(client):
+    h, agent_id = _signup_with_agent(client)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    expert = [{"key": "expert", "value": "Week 14"}]
+    kept = _post_trace(client, h, _payload(agent_id, _mid(), metadata=expert))
+    gone_agent = _create_agent(client, h)["uuid"]
+    gone = _post_trace(client, h, _payload(gone_agent, _mid(), metadata=expert))
+    assert client.delete(f"/agents/{gone_agent}", headers=h).status_code == 200
+
+    res = _convert(
+        client,
+        h,
+        trace_ids=[kept["uuid"], gone["uuid"]],
+        type="response",
+        evaluators=[mapped],
+    )
+    assert res.status_code == 200, res.text
+    assert _variable_values_by_test(res.json()["test_uuids"]) == [
+        {mapped: {"nurse": "Week 14"}},
+    ]
+    (warning,) = res.json()["warnings"]
+    assert "1 of the 2 traces could not be added" in warning
+    assert client.get("/tests", headers=h).json()["total"] == 1
 
 
 def test_convert_rejects_an_evaluator_the_workspace_cannot_see(client):
@@ -3748,7 +4020,7 @@ def test_a_conversation_filter_needs_its_agent(client):
     assert client.get("/traces", params={"agent_id": agent_id}, headers=h).json()["total"] == 1
 
 
-def test_unlinked_evaluator_scores_are_hidden_until_relinked(client):
+def test_scores_stay_after_their_evaluator_is_unlinked(client):
     h, agent_id = _signup_with_agent(client)
     _disable_auto_score(client, h, agent_id)
     kept, kept_ver = _create_clean_evaluator(client, h)
@@ -3817,35 +4089,14 @@ def test_unlinked_evaluator_scores_are_hidden_until_relinked(client):
     r = client.delete(f"/agents/{agent_id}/evaluators/{removed}", headers=h)
     assert r.status_code == 200, r.text
 
-    assert shown() == ({kept},) * 3
-    assert listed(score=f"{removed}:failed")["total"] == 0
-    bulk = client.post(
-        "/traces/bulk-delete",
-        json={"select_all": True, "agent_id": agent_id, "score": [f"{removed}:failed"]},
-        headers=h,
-    )
-    assert bulk.status_code == 200, bulk.text
-    assert listed()["total"] == 2
-    conversation_row = client.get(
-        "/traces/conversations", headers=h, params={"agent_id": agent_id}
-    ).json()["items"]
-    for row in conversation_row:
-        assert removed not in {
-            r["evaluator_uuid"] for r in row["last_turn"]["results"]
-        }
-    # With the removed evaluator unknown on every trace, sorting falls back to newest first.
+    # A trace keeps the scores it was given, whatever happens to the evaluator
+    # afterwards: every read still shows them, filters and sorts on them.
+    assert shown() == ({kept, removed},) * 3
+    assert listed(score=f"{removed}:failed")["total"] == 1
     assert [
         i["uuid"]
         for i in listed(sort_by_evaluator=removed, sort_order="asc")["items"]
-    ] == [other["uuid"], trace["uuid"]]
-
-    r = client.post(
-        f"/agents/{agent_id}/evaluators",
-        json={"evaluator_ids": [removed]},
-        headers=h,
-    )
-    assert r.status_code == 200, r.text
-    assert shown() == ({kept, removed},) * 3
+    ] == [trace["uuid"], other["uuid"]]
 
 
 def test_deleting_an_agent_keeps_the_scores_on_its_traces(client):
@@ -4136,3 +4387,925 @@ def test_feedback_filter_refuses_values_it_does_not_take(client, value):
     h, agent_id = _signup_with_agent(client)
     res = client.get("/traces", params={"agent_id": agent_id, "feedback": value}, headers=h)
     assert res.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Score one trace again
+# ---------------------------------------------------------------------------
+
+
+def _skip_open_runs(trace_uuid: str, error: str = "no_tool_call_evaluator"):
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'skipped', error = ?, "
+            "completed_at = updated_at WHERE trace_uuid = ? "
+            "AND status IN ('pending', 'processing')",
+            (error, trace_uuid),
+        )
+        conn.commit()
+
+
+def test_score_trace_queues_a_claimable_run_and_wakes_the_worker(client, monkeypatch):
+    import trace_scoring_nudge
+
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+    _skip_open_runs(trace["uuid"])
+    woken = []
+    monkeypatch.setattr(trace_scoring_nudge, "set", lambda: woken.append(True))
+
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=h)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["status"] == "pending"
+    new = [r for r in _runs_for_trace(trace["uuid"]) if r["uuid"] == body["run_uuid"]]
+    assert len(new) == 1
+    assert new[0]["status"] == "pending"
+    assert new[0]["agent_id"] == agent_id
+    assert new[0]["available_at"] <= ts.utc_now()
+    assert woken == [True]
+    runs = client.get(f"/traces/{trace['uuid']}/scores", headers=h).json()["runs"]
+    assert [r["status"] for r in runs] == ["pending", "skipped"]
+
+
+def test_score_trace_refuses_while_a_run_is_open(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=h)
+    assert res.status_code == 409
+    assert res.json()["detail"] == "This trace is already being scored"
+    assert len(_runs_for_trace(trace["uuid"])) == 1
+
+
+def test_score_trace_retries_a_trace_whose_scoring_failed(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+    _skip_open_runs(trace["uuid"])
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'failed' WHERE trace_uuid = ?",
+            (trace["uuid"],),
+        )
+        conn.commit()
+
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=h)
+    assert res.status_code == 200, res.text
+    assert [r["status"] for r in _runs_for_trace(trace["uuid"])].count("pending") == 1
+
+    # The worker takes the new run and leaves the old failed one alone. Open
+    # runs left by earlier tests would otherwise be claimed first.
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "DELETE FROM trace_eval_runs WHERE trace_uuid != ? "
+            "AND status IN ('pending', 'processing')",
+            (trace["uuid"],),
+        )
+        conn.commit()
+    claimed = db.claim_trace_eval_runs(
+        now=ts.utc_now(),
+        lease_seconds=ts.CLAIM_LEASE_SECONDS,
+        default_batch_size=20,
+        default_max_batches_per_org=1,
+    )
+    assert [run["uuid"] for run in claimed] == [res.json()["run_uuid"]]
+    assert sorted(r["status"] for r in _runs_for_trace(trace["uuid"])) == ["failed", "processing"]
+
+
+def test_score_trace_refuses_a_trace_that_was_scored(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'completed' WHERE trace_uuid = ?",
+            (trace["uuid"],),
+        )
+        conn.commit()
+
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=h)
+    assert res.status_code == 409
+    assert res.json()["detail"] == (
+        "Only a trace that was skipped or failed, or that has an evaluator set up "
+        "since it was scored, can be scored again"
+    )
+    assert len(_runs_for_trace(trace["uuid"])) == 1
+
+    _disable_auto_score(client, h, agent_id)
+    never_scored = _post_trace(client, h, _payload(agent_id, _mid()))
+    _set_trace_scoring(client, h, agent_id, True)
+    assert client.post(f"/traces/{never_scored['uuid']}/score", headers=h).status_code == 409
+    assert _runs_for_trace(never_scored["uuid"]) == []
+
+
+def test_score_trace_refuses_when_scoring_is_off(client):
+    h, agent_id = _signup_with_agent(client)
+    _disable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=h)
+    assert res.status_code == 400
+    assert res.json()["detail"] == "Trace scoring is turned off for this agent"
+    assert _runs_for_trace(trace["uuid"]) == []
+
+
+def test_score_trace_refuses_past_the_scored_traces_limit(client, monkeypatch):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _post_trace(client, h, _payload(agent_id, _mid()))
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+    _skip_open_runs(trace["uuid"])
+    _cap(monkeypatch, max_scored_traces=1)
+
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=h)
+    assert res.status_code == 429
+    assert res.json()["detail"] == "This workspace has reached its limit of scored traces"
+    assert len(_runs_for_trace(trace["uuid"])) == 1
+
+    _cap(monkeypatch, max_scored_traces=None)
+    assert client.post(f"/traces/{trace['uuid']}/score", headers=h).status_code == 200
+
+
+def test_score_trace_unknown_or_other_workspace_writes_nothing(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+    _skip_open_runs(trace["uuid"])
+
+    assert client.post(f"/traces/{uuid.uuid4()}/score", headers=h).status_code == 404
+    other = _signup(client)
+    assert client.post(f"/traces/{trace['uuid']}/score", headers=other).status_code in (403, 404)
+    assert len(_runs_for_trace(trace["uuid"])) == 1
+
+
+def test_score_trace_is_jwt_only(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))
+    _skip_open_runs(trace["uuid"])
+    res = client.post(f"/traces/{trace['uuid']}/score", headers=_api_key_headers(client, h))
+    assert res.status_code in (401, 403)
+    assert len(_runs_for_trace(trace["uuid"])) == 1
+
+
+
+
+def _mapped_evaluator(client, h, agent_uuid, mapping):
+    """An evaluator linked to the agent with each of `mapping`'s variables chosen."""
+    ev_uuid = _unmapped_evaluator(client, h, agent_uuid, list(mapping))
+    _map_variables(client, h, agent_uuid, ev_uuid, mapping)
+    return ev_uuid
+
+
+def _unmapped_evaluator(client, h, agent_uuid, variables):
+    """An evaluator linked to the agent with no trace part chosen for its variables."""
+    prompt = " ".join(f"{{{{{name}}}}}" for name in variables)
+    resp = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "evaluator_type": "llm",
+            "output_type": "binary",
+            "version": {
+                "judge_model": "openai/gpt-4.1",
+                "system_prompt": prompt,
+                "variables": [{"name": name} for name in variables],
+            },
+        },
+        headers=h,
+    )
+    assert resp.status_code == 200, resp.text
+    ev_uuid = resp.json()["uuid"]
+    r = client.post(
+        f"/agents/{agent_uuid}/evaluators",
+        json={"evaluator_ids": [ev_uuid]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    return ev_uuid
+
+
+def _map_variables(client, h, agent_uuid, ev_uuid, mapping):
+    r = client.put(
+        f"/agents/{agent_uuid}/evaluators/{ev_uuid}/trace-variables",
+        json={"trace_variables": mapping},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+
+
+def _judge_passing(*evaluator_uuids):
+    """A judge call that answers for exactly these evaluators, on every run sent."""
+
+    def invoke(config, dataset, **kwargs):
+        return ts.EvalOnlyCliResult(
+            returncode=0,
+            timed_out=False,
+            results=[
+                {
+                    "test_case_id": item["test_case"]["id"],
+                    "metrics": {
+                        "judge_results": {
+                            ev: {"evaluator_id": ev, "match": True, "reasoning": "ok"}
+                            for ev in evaluator_uuids
+                        }
+                    },
+                }
+                for item in dataset
+            ]
+        )
+
+    return invoke
+
+
+def _judge_down(config, dataset, **kwargs):
+    return ts.EvalOnlyCliResult(returncode=1, timed_out=False, results=[], error="judge down")
+
+
+def _score_trace(trace_uuid, invoke, attempts=1):
+    """Hand the trace's open run to the scoring engine as attempt `attempts`,
+    the way the claim does."""
+    run = dict(_runs_for_trace(trace_uuid)[0])
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'processing', attempts = ?, "
+            "missing_values = NULL, unconfigured_evaluators = NULL WHERE uuid = ?",
+            (attempts, run["uuid"]),
+        )
+        conn.commit()
+    ts.process_claimed_runs([{**run, "attempts": attempts}], invoke=invoke)
+    return db.get_trace_eval_run(run["uuid"])
+
+
+def _scores_run(client, h, trace_uuid):
+    r = client.get(f"/traces/{trace_uuid}/scores", headers=h)
+    assert r.status_code == 200, r.text
+    return r.json()["runs"][0]
+
+
+def _ev_name(client, h, ev_uuid):
+    return client.get(f"/evaluators/{ev_uuid}", headers=h).json()["name"]
+
+
+def test_run_completing_with_an_evaluator_left_out_records_it(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    assert _score_trace(trace, _judge_passing(clean))["status"] == "completed"
+
+    run = _scores_run(client, h, trace)
+    assert [result["evaluator_uuid"] for result in run["results"]] == [clean]
+    assert run["missing_values"] == [
+        {
+            "evaluator_uuid": mapped,
+            "name": _ev_name(client, h, mapped),
+            "variable": "nurse",
+            "source": "metadata.expert",
+        }
+    ]
+
+
+def test_run_skipped_for_missing_values_records_every_evaluator(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _unlink_all_evaluators(client, h, agent_id)
+    first = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    second = _mapped_evaluator(client, h, agent_id, {"doctor": "metadata.doctor"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    settled = _score_trace(trace, _judge_passing())
+
+    assert (settled["status"], settled["error"]) == ("skipped", "missing_trace_values")
+    assert {
+        (entry["evaluator_uuid"], entry["variable"], entry["source"])
+        for entry in _scores_run(client, h, trace)["missing_values"]
+    } == {(first, "nurse", "metadata.expert"), (second, "doctor", "metadata.doctor")}
+
+
+def test_an_evaluator_with_two_missing_variables_gets_two_entries(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(
+        client,
+        h,
+        agent_id,
+        {"nurse": "metadata.expert", "doctor": "metadata.doctor", "reply": "output.response"},
+    )
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    _score_trace(trace, _judge_passing(clean))
+
+    assert [
+        (entry["evaluator_uuid"], entry["variable"], entry["source"])
+        for entry in _scores_run(client, h, trace)["missing_values"]
+    ] == [
+        (mapped, "nurse", "metadata.expert"),
+        (mapped, "doctor", "metadata.doctor"),
+    ]
+
+
+def test_a_retried_run_replaces_what_it_recorded(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    assert _score_trace(trace, _judge_down)["status"] == "pending"
+    assert len(_scores_run(client, h, trace)["missing_values"]) == 1
+
+    assert _score_trace(trace, _judge_down, attempts=2)["status"] == "pending"
+    assert len(_scores_run(client, h, trace)["missing_values"]) == 1
+
+    _map_variables(client, h, agent_id, mapped, {"nurse": "metadata.doctor"})
+    _score_trace(trace, _judge_down, attempts=3)
+    assert [
+        entry["source"] for entry in _scores_run(client, h, trace)["missing_values"]
+    ] == ["metadata.doctor"]
+
+    _map_variables(client, h, agent_id, mapped, {"nurse": "output.response"})
+    settled = _score_trace(trace, _judge_passing(clean, mapped), attempts=4)
+    assert settled["status"] == "completed"
+    assert _scores_run(client, h, trace)["missing_values"] == []
+
+
+def _values_by_evaluator(run):
+    return {r["evaluator_uuid"]: r["variable_values"] for r in run["results"]}
+
+
+def test_a_score_keeps_the_values_its_evaluator_was_given(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "output.response"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(clean, mapped))["status"] == "completed"
+    expected = {
+        clean: None,
+        mapped: {"nurse": "Aapki beti ka agla vaccination 14 weeks pe hai."},
+    }
+
+    assert _values_by_evaluator(_scores_run(client, h, trace)) == expected
+    [row] = client.get(f"/traces?agent_id={agent_id}", headers=h).json()["items"]
+    assert _values_by_evaluator(row) == expected
+
+    _map_variables(client, h, agent_id, mapped, {"nurse": "conversation_id"})
+    assert _values_by_evaluator(_scores_run(client, h, trace)) == expected
+
+
+def test_a_score_uses_a_fixed_value(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "fixed:Week 14"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(clean, mapped))["status"] == "completed"
+    assert _values_by_evaluator(_scores_run(client, h, trace)) == {
+        clean: None,
+        mapped: {"nurse": "Week 14"},
+    }
+
+
+def test_a_rescore_copies_the_values_of_the_scores_it_keeps(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _unlink_all_evaluators(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "conversation_id"})
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["doctor"])
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(mapped))["status"] == "completed"
+    _map_variables(client, h, agent_id, unmapped, {"doctor": "message_id"})
+    _map_variables(client, h, agent_id, mapped, {"nurse": "output.response"})
+
+    assert client.post(f"/traces/{trace}/score", headers=h).status_code == 200
+    _score_open_run(trace, _judge_passing(unmapped))
+
+    values = _values_by_evaluator(_scores_run(client, h, trace))
+    assert values[mapped] == {"nurse": "conv-1"}
+    assert set(values[unmapped]) == {"doctor"}
+
+
+def test_a_run_that_has_moved_on_is_not_written_by_a_stale_worker(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    run_uuid = _runs_for_trace(trace)[0]["uuid"]
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'processing', attempts = 2 WHERE uuid = ?",
+            (run_uuid,),
+        )
+        conn.commit()
+
+    entry = {"evaluator_uuid": "x", "variable": "y", "source": "input"}
+    db.set_trace_eval_run_missing_values(run_uuid, [entry], ["x"], attempts=1)
+    stale = db.get_trace_eval_run(run_uuid)
+    assert (stale["missing_values"], stale["unconfigured_evaluators"]) == (None, None)
+
+
+def test_a_failed_record_does_not_stop_the_run_settling(client, monkeypatch):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("busy")
+
+    monkeypatch.setattr(db, "set_trace_eval_run_missing_values", boom)
+    assert _score_trace(trace, _judge_passing(clean))["status"] == "completed"
+    assert _scores_run(client, h, trace)["missing_values"] == []
+
+
+def test_a_fully_filled_run_records_nothing(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"model": "metadata.gen_ai.request.model"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    assert _score_trace(trace, _judge_passing(clean, mapped))["status"] == "completed"
+    assert _scores_run(client, h, trace)["missing_values"] == []
+
+
+def test_a_tool_call_turn_with_no_tool_call_evaluator_records_nothing(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(
+        client,
+        h,
+        _payload(
+            agent_id,
+            _mid(),
+            output={"tool_calls": [{"tool": "get_schedule", "arguments": {}}]},
+        ),
+    )["uuid"]
+
+    settled = _score_trace(trace, _judge_passing())
+
+    assert (settled["status"], settled["error"]) == ("skipped", "no_tool_call_evaluator")
+    assert settled["missing_values"] is None
+    assert _scores_run(client, h, trace)["missing_values"] == []
+
+
+def test_an_unlinked_evaluators_missing_value_stays_on_the_trace(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(trace, _judge_passing(clean))
+
+    r = client.delete(f"/agents/{agent_id}/evaluators/{mapped}", headers=h)
+    assert r.status_code == 200, r.text
+    assert [
+        entry["evaluator_uuid"] for entry in _scores_run(client, h, trace)["missing_values"]
+    ] == [mapped]
+
+
+def test_a_missing_value_shows_the_evaluators_current_name(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(trace, _judge_passing(clean))
+
+    new_name = f"renamed-{uuid.uuid4().hex[:6]}"
+    r = client.put(f"/evaluators/{mapped}", json={"name": new_name}, headers=h)
+    assert r.status_code == 200, r.text
+    assert _scores_run(client, h, trace)["missing_values"][0]["name"] == new_name
+
+
+def test_a_missing_value_keeps_a_deleted_evaluators_name(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    mapped = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    name = _ev_name(client, h, mapped)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(trace, _judge_passing(clean))
+
+    r = client.delete(f"/evaluators/{mapped}", headers=h)
+    assert r.status_code == 200, r.text
+    assert _scores_run(client, h, trace)["missing_values"][0]["name"] == name
+
+
+def test_run_completing_with_an_unconfigured_evaluator_records_it(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    assert _score_trace(trace, _judge_passing(clean))["status"] == "completed"
+
+    run = _scores_run(client, h, trace)
+    assert [result["evaluator_uuid"] for result in run["results"]] == [clean]
+    assert run["unconfigured_evaluators"] == [
+        {"evaluator_uuid": unmapped, "name": _ev_name(client, h, unmapped)}
+    ]
+    assert run["missing_values"] == []
+
+
+def test_run_with_every_evaluator_unconfigured_is_skipped_and_records_them(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _unlink_all_evaluators(client, h, agent_id)
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+
+    settled = _score_trace(trace, _judge_passing())
+
+    assert (settled["status"], settled["error"]) == ("skipped", "no_usable_evaluators")
+    assert [
+        entry["evaluator_uuid"]
+        for entry in _scores_run(client, h, trace)["unconfigured_evaluators"]
+    ] == [unmapped]
+
+
+def test_an_unconfigured_evaluator_is_recorded_only_on_the_traces_it_would_score(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    trace = _post_trace(
+        client,
+        h,
+        _payload(
+            agent_id,
+            _mid(),
+            output={"tool_calls": [{"tool": "get_schedule", "arguments": {}}]},
+        ),
+    )["uuid"]
+
+    settled = _score_trace(trace, _judge_passing())
+
+    assert settled["error"] == "no_tool_call_evaluator"
+    assert _scores_run(client, h, trace)["unconfigured_evaluators"] == []
+
+
+def test_configuring_an_evaluator_later_leaves_an_earlier_run_as_it_was(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    old_trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(old_trace, _judge_passing(clean))
+
+    _map_variables(client, h, agent_id, unmapped, {"nurse": "output.response"})
+    new_trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(new_trace, _judge_passing(clean, unmapped))
+
+    assert [
+        entry["evaluator_uuid"]
+        for entry in _scores_run(client, h, old_trace)["unconfigured_evaluators"]
+    ] == [unmapped]
+    assert _scores_run(client, h, new_trace)["unconfigured_evaluators"] == []
+
+
+def test_an_unconfigured_evaluator_shows_its_current_name_and_stays_once_unlinked(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(trace, _judge_passing(clean))
+
+    new_name = f"renamed-{uuid.uuid4().hex[:6]}"
+    r = client.put(f"/evaluators/{unmapped}", json={"name": new_name}, headers=h)
+    assert r.status_code == 200, r.text
+    assert _scores_run(client, h, trace)["unconfigured_evaluators"][0]["name"] == new_name
+
+    r = client.delete(f"/agents/{agent_id}/evaluators/{unmapped}", headers=h)
+    assert r.status_code == 200, r.text
+    assert [
+        entry["evaluator_uuid"]
+        for entry in _scores_run(client, h, trace)["unconfigured_evaluators"]
+    ] == [unmapped]
+
+
+def test_missing_values_stay_off_the_trace_list(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(trace, _judge_passing(clean))
+
+    assert "missing_values" not in _list_item(client, h, trace)
+
+
+# Scoring again with only the evaluators set up since the last run
+
+
+def _scored_with_one_unconfigured(client, h, agent_id):
+    """A trace whose completed run scored `clean` and recorded `unmapped` as unconfigured."""
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    unmapped = _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(clean))["status"] == "completed"
+    return trace, clean, unmapped
+
+
+def _score_open_run(trace_uuid, invoke):
+    run = next(
+        dict(r) for r in _runs_for_trace(trace_uuid) if r["status"] == "pending"
+    )
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'processing', attempts = 1 WHERE uuid = ?",
+            (run["uuid"],),
+        )
+        conn.commit()
+    ts.process_claimed_runs([{**run, "attempts": 1}], invoke=invoke)
+    return db.get_trace_eval_run(run["uuid"])
+
+
+def _recording(invoke, calls):
+    def wrapped(config, dataset, **kwargs):
+        calls.append((config, dataset))
+        return invoke(config, dataset, **kwargs)
+
+    return wrapped
+
+
+def test_score_trace_refuses_a_completed_trace_with_nothing_newly_set_up(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, _ = _scored_with_one_unconfigured(client, h, agent_id)
+
+    res = client.post(f"/traces/{trace}/score", headers=h)
+    assert res.status_code == 409
+    assert len(_runs_for_trace(trace)) == 1
+
+
+def test_score_trace_limits_a_completed_trace_to_the_evaluators_set_up_since(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, clean, unmapped = _scored_with_one_unconfigured(client, h, agent_id)
+    _map_variables(client, h, agent_id, unmapped, {"nurse": "output.response"})
+
+    res = client.post(f"/traces/{trace}/score", headers=h)
+    assert res.status_code == 200, res.text
+    new_uuid = res.json()["run_uuid"]
+    new = db.get_trace_eval_run(new_uuid)
+    assert new["status"] == "pending"
+    assert json.loads(new["only_evaluators"]) == [unmapped]
+    with db.get_db_connection() as conn:
+        copied = conn.execute(
+            "SELECT evaluator_uuid, value, reasoning FROM trace_eval_scores WHERE run_uuid = ?",
+            (new_uuid,),
+        ).fetchall()
+    assert [tuple(row) for row in copied] == [(clean, 1, "ok")]
+
+    runs = client.get(f"/traces/{trace}/scores", headers=h).json()["runs"]
+    assert runs[0]["newly_scored_evaluators"] == [
+        {"evaluator_uuid": unmapped, "name": _ev_name(client, h, unmapped)}
+    ]
+    assert runs[1]["newly_scored_evaluators"] == []
+
+    calls = []
+    settled = _score_open_run(trace, _recording(_judge_passing(unmapped), calls))
+    assert settled["status"] == "completed"
+    [(config, _)] = calls
+    assert [ev["id"] for ev in config["evaluators"]] == [unmapped]
+    run = _scores_run(client, h, trace)
+    assert sorted(r["evaluator_uuid"] for r in run["results"]) == sorted([clean, unmapped])
+    assert run["unconfigured_evaluators"] == []
+    assert sorted(
+        r["evaluator_uuid"] for r in _list_item(client, h, trace)["results"]
+    ) == sorted([clean, unmapped])
+
+
+def test_scoring_only_newly_configured_evaluators_with_no_value_completes_on_the_copied_scores(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, clean, unmapped = _scored_with_one_unconfigured(client, h, agent_id)
+    _map_variables(client, h, agent_id, unmapped, {"nurse": "metadata.expert"})
+    assert client.post(f"/traces/{trace}/score", headers=h).status_code == 200
+
+    calls = []
+    settled = _score_open_run(trace, _recording(_judge_passing(unmapped), calls))
+
+    assert (settled["status"], settled["error"]) == ("completed", None)
+    assert calls == []
+    run = _scores_run(client, h, trace)
+    assert [r["evaluator_uuid"] for r in run["results"]] == [clean]
+    assert run["missing_values"] == [
+        {
+            "evaluator_uuid": unmapped,
+            "name": _ev_name(client, h, unmapped),
+            "variable": "nurse",
+            "source": "metadata.expert",
+        }
+    ]
+    assert run["unconfigured_evaluators"] == []
+
+
+def test_scoring_only_newly_configured_evaluators_keeps_the_evaluators_still_not_set_up(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    first = _unmapped_evaluator(client, h, agent_id, ["nurse"])
+    second = _unmapped_evaluator(client, h, agent_id, ["doctor"])
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _score_trace(trace, _judge_passing(clean))
+    _map_variables(client, h, agent_id, first, {"nurse": "output.response"})
+    assert client.post(f"/traces/{trace}/score", headers=h).status_code == 200
+
+    settled = _score_open_run(trace, _judge_passing(first))
+
+    assert settled["status"] == "completed"
+    run = _scores_run(client, h, trace)
+    assert [e["evaluator_uuid"] for e in run["newly_scored_evaluators"]] == [first]
+    assert [e["evaluator_uuid"] for e in run["unconfigured_evaluators"]] == [second]
+
+
+def test_newly_eligible_evaluators_is_empty_for_an_unknown_agent():
+    assert db._newly_eligible_evaluators(str(uuid.uuid4()), ["x"]) == []
+
+
+def test_scoring_only_newly_configured_evaluators_that_cannot_settle_is_handed_back(client, monkeypatch):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, unmapped = _scored_with_one_unconfigured(client, h, agent_id)
+    _map_variables(client, h, agent_id, unmapped, {"nurse": "metadata.expert"})
+    assert client.post(f"/traces/{trace}/score", headers=h).status_code == 200
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("busy")
+
+    monkeypatch.setattr(db, "settle_trace_eval_run_completed", boom)
+    settled = _score_open_run(trace, _judge_passing(unmapped))
+
+    assert (settled["status"], settled["error"]) == ("pending", "busy")
+
+
+# ---------------------------------------------------------------------------
+# A new feedback comment scores the trace again with the evaluators reading it
+# ---------------------------------------------------------------------------
+
+
+def _scored_trace_with_comment_evaluator(client, h, agent_id):
+    """A trace whose completed run scored `clean`, with `why` reading the comment."""
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    why = _mapped_evaluator(client, h, agent_id, {"why": "feedback.comment"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(clean))["status"] == "completed"
+    return trace, clean, why
+
+
+def _put_feedback(client, h, trace, **body):
+    r = client.put(f"/traces/{trace}/feedback", json=body, headers=h)
+    assert r.status_code == 200, r.text
+
+
+def test_new_feedback_comment_scores_again_with_only_the_evaluators_reading_it(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, why = _scored_trace_with_comment_evaluator(client, h, agent_id)
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    pending = [r for r in _runs_for_trace(trace) if r["status"] == "pending"]
+    assert len(pending) == 1
+    assert json.loads(pending[0]["only_evaluators"]) == [why]
+
+
+def test_scoring_again_for_a_comment_keeps_the_other_missing_values(client):
+    h, agent_id = _signup_with_agent(client)
+    clean, _ = _enable_auto_score(client, h, agent_id)
+    why = _mapped_evaluator(client, h, agent_id, {"why": "feedback.comment"})
+    nurse = _mapped_evaluator(client, h, agent_id, {"nurse": "metadata.expert"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(clean))["status"] == "completed"
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+    assert _score_open_run(trace, _judge_passing(why))["status"] == "completed"
+
+    assert [
+        (entry["evaluator_uuid"], entry["variable"])
+        for entry in _scores_run(client, h, trace)["missing_values"]
+    ] == [(nurse, "nurse")]
+
+
+def test_feedback_comment_with_no_evaluator_reading_it_scores_nothing(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, _ = _scored_with_one_unconfigured(client, h, agent_id)
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    assert len(_runs_for_trace(trace)) == 1
+
+
+def test_feedback_comment_read_by_an_evaluator_that_cannot_score_scores_nothing(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, _ = _scored_with_one_unconfigured(client, h, agent_id)
+    # It reads the comment, but judges a basic agent, not this one.
+    r = client.post(
+        "/evaluators",
+        json={
+            "name": f"ev-{uuid.uuid4().hex[:6]}",
+            "evaluator_type": "llm-general",
+            "output_type": "binary",
+            "version": {
+                "judge_model": "openai/gpt-4.1",
+                "system_prompt": "{{why}}",
+                "variables": [{"name": "why"}],
+            },
+        },
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    other = r.json()["uuid"]
+    r = client.post(
+        f"/agents/{agent_id}/evaluators",
+        json={"evaluator_ids": [other]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    _map_variables(client, h, agent_id, other, {"why": "feedback.comment"})
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    assert len(_runs_for_trace(trace)) == 1
+
+
+def test_changed_or_cleared_feedback_comment_scores_nothing(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, why = _scored_trace_with_comment_evaluator(client, h, agent_id)
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+    assert _score_open_run(trace, _judge_passing(why))["status"] == "completed"
+    runs = len(_runs_for_trace(trace))
+
+    _put_feedback(client, h, trace, is_correct=True, comment=" It should say 5 mg ")
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 10 mg")
+    _put_feedback(client, h, trace, is_correct=True, comment="")
+    _put_feedback(client, h, trace, is_correct=None)
+
+    assert len(_runs_for_trace(trace)) == runs
+
+
+def test_feedback_comment_adds_no_run_while_one_is_open(client):
+    h, agent_id = _signup_with_agent(client)
+    trace, _, _ = _scored_trace_with_comment_evaluator(client, h, agent_id)
+    _put_feedback(client, h, trace, is_correct=False, comment="first")
+
+    _put_feedback(client, h, trace, is_correct=False, comment="second")
+
+    assert [r["status"] for r in _runs_for_trace(trace)].count("pending") == 1
+
+
+def test_feedback_is_saved_when_scoring_again_fails(client, monkeypatch):
+    import routers.traces as traces_router
+
+    h, agent_id = _signup_with_agent(client)
+    trace, _, _ = _scored_trace_with_comment_evaluator(client, h, agent_id)
+
+    def _boom(**kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(traces_router, "create_trace_rescore_run", _boom)
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    feedback = client.get(f"/traces/{trace}", headers=h).json()["feedback"]
+    assert feedback["comment"] == "It should say 5 mg"
+
+
+def _pending_runs(trace_uuid):
+    return [r for r in _runs_for_trace(trace_uuid) if r["status"] == "pending"]
+
+
+def test_new_feedback_comment_scores_a_skipped_trace_again_in_full(client):
+    h, agent_id = _signup_with_agent(client)
+    _set_trace_scoring(client, h, agent_id, True)
+    _unlink_all_evaluators(client, h, agent_id)
+    why = _mapped_evaluator(client, h, agent_id, {"why": "feedback.comment"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    assert _score_trace(trace, _judge_passing(why))["status"] == "skipped"
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    [run] = _pending_runs(trace)
+    assert run["only_evaluators"] is None
+
+
+def test_new_feedback_comment_scores_a_failed_trace_again_in_full(client):
+    h, agent_id = _signup_with_agent(client)
+    _enable_auto_score(client, h, agent_id)
+    _mapped_evaluator(client, h, agent_id, {"why": "feedback.comment"})
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE trace_eval_runs SET status = 'failed', completed_at = updated_at "
+            "WHERE trace_uuid = ?",
+            (trace,),
+        )
+        conn.commit()
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    [run] = _pending_runs(trace)
+    assert run["only_evaluators"] is None
+
+
+def test_new_feedback_comment_scores_nothing_on_a_trace_never_scored(client):
+    h, agent_id = _signup_with_agent(client)
+    _disable_auto_score(client, h, agent_id)
+    trace = _post_trace(client, h, _payload(agent_id, _mid()))["uuid"]
+    _enable_auto_score(client, h, agent_id)
+    _mapped_evaluator(client, h, agent_id, {"why": "feedback.comment"})
+
+    _put_feedback(client, h, trace, is_correct=False, comment="It should say 5 mg")
+
+    assert _runs_for_trace(trace) == []

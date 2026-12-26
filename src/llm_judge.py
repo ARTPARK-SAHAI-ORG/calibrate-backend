@@ -10,6 +10,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from utils import is_tool_call_evaluator
+
 logger = logging.getLogger(__name__)
 
 _VARIABLE_PATTERN = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
@@ -30,8 +32,19 @@ def render_template(template: str, variables: Dict[str, Any]) -> str:
     return _VARIABLE_PATTERN.sub(_sub, template)
 
 
+def _rubric_order(entry: Dict[str, Any]) -> float:
+    value = entry.get("value")
+    if isinstance(value, bool):
+        return 0 if value else 1
+    return value if isinstance(value, (int, float)) else 0
+
+
 def _format_scale_rubric(output_config: Optional[Dict[str, Any]]) -> str:
-    """If any scale entry has a `description`, return a multi-line rubric block the judge
+    """Rows always go true then false, or lowest number first, never in the stored
+    order: people can reorder the options they see, and that must not
+    change the judge's prompt.
+
+    If any scale entry has a `description`, return a multi-line rubric block the judge
     can read to understand what each value means. Empty string when no descriptions present.
 
     Format:
@@ -44,7 +57,7 @@ def _format_scale_rubric(output_config: Optional[Dict[str, Any]]) -> str:
     if not isinstance(scale, list):
         return ""
     lines = []
-    for entry in scale:
+    for entry in sorted(scale, key=_rubric_order):
         desc = entry.get("description")
         if not desc:
             continue
@@ -129,6 +142,8 @@ def _calibrate_evaluator_def(
     }
     if ev.get("uuid"):
         out["id"] = ev["uuid"]
+    if is_tool_call_evaluator(ev):
+        out["tool_call"] = True
     if out["type"] == "rating":
         scale_min, scale_max = _scale_bounds(ev.get("output_config"))
         if scale_min is not None and scale_max is not None:
@@ -156,11 +171,12 @@ def _render_with_rubric(
     for k, v in variable_values.items():
         render_vars.setdefault(k, v)
 
-    rendered = render_template(ev.get("system_prompt", ""), render_vars)
+    return _with_rubric(render_template(ev.get("system_prompt", ""), render_vars), ev)
+
+
+def _with_rubric(prompt: str, ev: Dict[str, Any]) -> str:
     rubric = _format_scale_rubric(ev.get("output_config"))
-    if rubric:
-        rendered = rendered.rstrip() + rubric
-    return rendered
+    return prompt.rstrip() + rubric if rubric else prompt
 
 
 def build_evaluator_cli_payload(
@@ -233,6 +249,12 @@ def refresh_evaluators_to_live(
     return refreshed
 
 
+def _unrendered_prompt(ev: Dict[str, Any]) -> str:
+    """The prompt with `{{variable}}` placeholders left for calibrate and the rubric appended."""
+    # Calibrate fills only the exact `{{name}}`, so `{{ name }}` is tidied to that form.
+    return _with_rubric(_VARIABLE_PATTERN.sub(r"{{\1}}", ev.get("system_prompt") or ""), ev)
+
+
 def build_evaluator_cli_payload_unrendered(
     evaluators: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
@@ -245,14 +267,7 @@ def build_evaluator_cli_payload_unrendered(
     `payload.evaluator_variables[<evaluator_uuid>] = {var: value}` and those
     values become per-test `criteria[].arguments`.
     """
-    payload = []
-    for ev in evaluators:
-        rendered_prompt = ev.get("system_prompt", "")
-        rubric = _format_scale_rubric(ev.get("output_config"))
-        if rubric:
-            rendered_prompt = rendered_prompt.rstrip() + rubric
-        payload.append(_calibrate_evaluator_def(ev, rendered_prompt))
-    return payload
+    return [_calibrate_evaluator_def(ev, _unrendered_prompt(ev)) for ev in evaluators]
 
 
 def build_test_evaluators_payload(
@@ -299,15 +314,8 @@ def build_test_evaluators_payload(
                 used_names.add(name)
                 name_for_uuid[evaluator_uuid] = name
 
-                # Top-level definition: leave {{variable}} placeholders unrendered so calibrate
-                # can substitute per-test arguments. Rubric block IS appended.
-                rendered_prompt = ev.get("system_prompt", "")
-                rubric = _format_scale_rubric(ev.get("output_config"))
-                if rubric:
-                    rendered_prompt = rendered_prompt.rstrip() + rubric
-
                 ev_with_name = {**ev, "name": name}
-                top_level.append(_calibrate_evaluator_def(ev_with_name, rendered_prompt))
+                top_level.append(_calibrate_evaluator_def(ev_with_name, _unrendered_prompt(ev)))
 
             ref: Dict[str, Any] = {"name": name_for_uuid[evaluator_uuid]}
             arguments = ev.get("variable_values") or {}

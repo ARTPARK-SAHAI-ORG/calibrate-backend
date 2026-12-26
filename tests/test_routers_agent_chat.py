@@ -122,10 +122,19 @@ CONNECTION = {"agent_url": "https://example.com/a", "connection_verified": True,
 
 
 def test_get_names_the_agent(client):
-    _, agent, token = _chat_agent(client, interaction_type="general")
-    assert client.get(f"/public/agent-chat/{token}").json() == {
+    h, agent, token = _chat_agent(client, interaction_type="general")
+    hidden = {
         "agent_name": agent["name"],
         "interaction_type": "general",
+        "agent_id": None,
+        "org_uuid": None,
+    }
+    assert client.get(f"/public/agent-chat/{token}").json() == hidden
+    assert client.get(f"/public/agent-chat/{token}", headers=_signup(client)).json() == hidden
+    assert client.get(f"/public/agent-chat/{token}", headers=h).json() == {
+        **hidden,
+        "agent_id": agent["uuid"],
+        "org_uuid": agent["org_uuid"],
     }
 
 
@@ -565,6 +574,18 @@ def test_feedback_is_set_and_cleared(client):
     assert _feedback(client, token, trace_uuid, True, "x" * 2001).status_code == 422
 
 
+def test_feedback_on_a_chat_reply_scores_it_again_for_a_new_comment(client):
+    _, agent, token = _chat_agent(client)
+    with patch.object(public, "agent_reply", _llm()):
+        trace_uuid = _send(client, token).json()["trace_uuid"]
+
+    with patch.object(public, "rescore_for_new_feedback_comment") as rescore:
+        assert _feedback(client, token, trace_uuid, False, "Wrong date").status_code == 200
+    (org_uuid, trace, body), _ = rescore.call_args
+    assert org_uuid == agent["org_uuid"] and trace["uuid"] == trace_uuid
+    assert body.comment == "Wrong date"
+
+
 def test_feedback_is_refused_for_another_agents_trace_and_an_api_trace(client):
     h, agent, token = _chat_agent(client)
     _, _, other_token = _chat_agent(client, h=h)
@@ -616,3 +637,15 @@ def test_an_agent_with_no_model_saved_chats_on_the_default_agent_model(client, m
     with patch.object(public, "agent_reply", _llm()) as llm:
         _send(client, token)
     assert llm.call_args.kwargs["model"] == "google/gemini-3.5-flash-lite"
+
+
+def test_built_agent_reads_its_knowledge_base_in_chat(client):
+    _, _, token = _chat_agent(
+        client,
+        config={"system_prompt": "Be brief.", "knowledge_base": {"text": "Open 9 to 5."}},
+    )
+    with patch.object(public, "agent_reply", _llm()) as llm:
+        assert _send(client, token).status_code == 200
+    prompt = llm.call_args.kwargs["system_prompt"]
+    assert prompt.startswith("Be brief.\n\n# Knowledge base")
+    assert prompt.endswith("Open 9 to 5.")

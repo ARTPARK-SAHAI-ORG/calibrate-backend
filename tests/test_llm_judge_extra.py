@@ -46,6 +46,18 @@ def test_format_scale_rubric_empty_and_full():
     assert _format_scale_rubric({"scale": [{"value": 1, "name": "A"}]}) == ""
 
 
+def test_format_scale_rubric_ignores_the_order_people_see():
+    def rubric(*values):
+        return _format_scale_rubric(
+            {"scale": [{"value": v, "description": f"d{v}"} for v in values]}
+        )
+
+    assert rubric(3, 1, 2) == rubric(1, 2, 3)
+    assert rubric(1, 2, 3).index("d1") < rubric(1, 2, 3).index("d3")
+    assert rubric(False, True) == rubric(True, False)
+    assert rubric(True, False).index("dTrue") < rubric(True, False).index("dFalse")
+
+
 def test_scale_bounds():
     assert _scale_bounds(None) == (None, None)
     assert _scale_bounds({}) == (None, None)
@@ -73,6 +85,14 @@ def test_calibrate_evaluator_def_rating_with_bounds_and_uuid():
     out = _calibrate_evaluator_def(bin_ev, rendered_prompt="p")
     assert "scale_min" not in out and "scale_max" not in out
     assert "id" not in out
+    assert "tool_call" not in out
+
+
+def test_calibrate_evaluator_def_marks_tool_call_evaluator():
+    ev = {"name": "t", "judge_model": "m", "output_type": "binary", "evaluator_type": "tool-call"}
+    assert _calibrate_evaluator_def(ev, rendered_prompt="p")["tool_call"] is True
+    llm_ev = {**ev, "evaluator_type": "llm"}
+    assert "tool_call" not in _calibrate_evaluator_def(llm_ev, rendered_prompt="p")
 
 
 def test_render_with_rubric_substitutes_variables_and_appends_rubric():

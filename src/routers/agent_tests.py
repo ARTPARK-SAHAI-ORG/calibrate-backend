@@ -58,7 +58,6 @@ from db import (
     update_agent_test_job,
     update_agent_test_job_visibility,
     set_agent_test_job_name,
-    get_agent_test_job_position,
     get_agent_test_jobs_for_agent_summary,
     get_agent_test_jobs_for_org_summary,
     delete_agent_test_job,
@@ -94,6 +93,7 @@ from utils import (
     compute_share_token_toggle,
     job_slot,
     with_calibrate_eval_header,
+    agent_system_prompt,
     TaskStatus,
     InitialTaskStatus,
     TaskCreateResponse,
@@ -1170,25 +1170,18 @@ def _prefetch_evaluator_cache(
     return {uid: found.get(uid) for uid in all_uuids}
 
 
-def _auto_run_name(job_type: str, position: int) -> str:
+def _auto_run_name(job_type: str, number: int) -> str:
     """The name a run displays when nobody has given it one."""
     if job_type == "llm-unit-test":
-        return f"Run {position}"
+        return f"Run {number}"
     if job_type == "llm-benchmark":
-        return f"Benchmark {position}"
+        return f"Benchmark {number}"
     return "Job"
 
 
 def run_display_name(job: Dict[str, Any]) -> str:
-    """The name of one run held on its own, for callers with no ordered list to
-    count against (run detail, benchmark detail, the shared-link views).
-
-    Falls back to a position query, so prefer the list endpoints' own counting
-    when a whole list is already in hand.
-    """
-    return job.get("name") or _auto_run_name(
-        job.get("type", ""), get_agent_test_job_position(job["uuid"])
-    )
+    """The name a user gave the run, else its stored number."""
+    return job.get("name") or _auto_run_name(job["type"], job["run_number"])
 
 
 def _build_agent_test_run_item_fields(
@@ -1361,27 +1354,13 @@ def get_agent_test_runs(
     # Get all jobs for this agent
     jobs = get_agent_test_jobs_for_agent_summary(agent_uuid)
 
-    # Name in chronological order (oldest = "Run 1") so a run's number never
-    # shifts when a newer run is added, then build items newest-first. Names are
-    # assigned before any filtering so they stay stable regardless of filters.
-    # A renamed run still consumes its number, so renaming one never renumbers
-    # the rest.
-    jobs_asc = sorted(jobs, key=lambda j: (j.get("created_at", ""), j.get("id", 0)))
-    counts: Dict[str, int] = {}
-    name_map: Dict[str, str] = {}
-    for job in jobs_asc:
-        job_type = job.get("type", "")
-        counts[job_type] = counts.get(job_type, 0) + 1
-        name_map[job["uuid"]] = job.get("name") or _auto_run_name(
-            job_type, counts[job_type]
-        )
-
     runs = []
     evaluator_cache = _prefetch_evaluator_cache(jobs)
     for job in jobs:  # already newest-first
-        name = name_map.get(job["uuid"], "Job")
         run_item = AgentTestRunListItem(
-            **_build_agent_test_run_item_fields(job, name, evaluator_cache)
+            **_build_agent_test_run_item_fields(
+                job, run_display_name(job), evaluator_cache
+            )
         )
         runs.append(run_item)
 
@@ -1442,27 +1421,12 @@ def get_all_test_runs_for_user(
     """List all test runs, most recent first."""
     jobs = get_agent_test_jobs_for_org_summary(ctx.org_uuid, job_type=type)
 
-    # Per-agent counters for naming ("Run 1", "Benchmark 2", …).
-    # We need ascending order to assign names correctly, then flip back.
-    # A renamed run still consumes its number, so renaming one never renumbers
-    # the rest.
-    jobs_asc = sorted(jobs, key=lambda j: (j.get("created_at", ""), j.get("id", 0)))
-    counts: Dict[tuple, int] = {}
-    name_map: Dict[str, str] = {}  # job uuid → display name
-
-    for job in jobs_asc:
-        key = (job.get("agent_id", ""), job.get("type", ""))
-        counts[key] = counts.get(key, 0) + 1
-        name_map[job["uuid"]] = job.get("name") or _auto_run_name(key[1], counts[key])
-
-    # Build every run item FIRST (before status/has_failures filtering) so the
-    # "Run N"/"Benchmark N" names stay stable regardless of which filters apply.
     runs = []
     evaluator_cache = _prefetch_evaluator_cache(jobs)
     for job in jobs:  # already newest-first
         run_item = GlobalTestRunListItem(
             **_build_agent_test_run_item_fields(
-                job, name_map[job["uuid"]], evaluator_cache
+                job, run_display_name(job), evaluator_cache
             ),
             # Agent identity (global-only fields)
             agent_id=job.get("agent_id", ""),
@@ -1917,7 +1881,7 @@ def _build_calibrate_config(
 
     config = {
         "params": {"model": model},
-        "system_prompt": agent_config.get("system_prompt", ""),
+        "system_prompt": agent_system_prompt(agent_config),
         "tools": tool_configs,
         "test_cases": all_test_cases,
     }

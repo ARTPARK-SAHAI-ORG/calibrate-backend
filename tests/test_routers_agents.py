@@ -521,6 +521,86 @@ def test_link_list_and_unlink_evaluator(client):
     assert r.status_code == 404
 
 
+
+def _agent_evaluator_ids(client, h, agent_uuid):
+    r = client.get(f"/agents/{agent_uuid}/evaluators", headers=h)
+    assert r.status_code == 200, r.text
+    return {e["uuid"] for e in r.json()["items"]}
+
+
+def test_bulk_unlink_evaluators_removes_several_in_one_call(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"bu-{uuid.uuid4().hex[:6]}")["uuid"]
+    ev1, ev2, keep = (_create_evaluator(client, h) for _ in range(3))
+    _link_evaluators(client, h, agent, ev1, ev2, keep)
+
+    r = client.post(
+        f"/agents/{agent}/evaluators/bulk-unlink",
+        json={"evaluator_ids": [ev1, ev2]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"removed_count": 2, "message": "Removed 2 evaluator(s) from agent"}
+    remaining = _agent_evaluator_ids(client, h, agent)
+    assert ev1 not in remaining and ev2 not in remaining
+    assert keep in remaining
+
+    # Re-linking after a bulk unlink works.
+    _link_evaluators(client, h, agent, ev1)
+    assert ev1 in _agent_evaluator_ids(client, h, agent)
+
+
+def test_bulk_unlink_evaluators_skips_unlinked_and_unknown(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"bu-{uuid.uuid4().hex[:6]}")["uuid"]
+    linked, never_linked = _create_evaluator(client, h), _create_evaluator(client, h)
+    _link_evaluators(client, h, agent, linked)
+
+    r = client.post(
+        f"/agents/{agent}/evaluators/bulk-unlink",
+        json={"evaluator_ids": [linked, never_linked, str(uuid.uuid4())]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["removed_count"] == 1
+
+    # Repeating the same call removes nothing and still succeeds.
+    r = client.post(
+        f"/agents/{agent}/evaluators/bulk-unlink",
+        json={"evaluator_ids": [linked]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["removed_count"] == 0
+
+
+def test_bulk_unlink_evaluators_rejects_empty(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"bu-{uuid.uuid4().hex[:6]}")["uuid"]
+    r = client.post(
+        f"/agents/{agent}/evaluators/bulk-unlink", json={"evaluator_ids": []}, headers=h
+    )
+    assert r.status_code == 400
+    assert r.json()["detail"] == "evaluator_ids must not be empty"
+
+
+def test_bulk_unlink_evaluators_refuses_missing_or_foreign_agent(client):
+    ha = _signup(client)
+    agent = _create_agent(client, ha, f"bu-{uuid.uuid4().hex[:6]}")["uuid"]
+    ev = _create_evaluator(client, ha)
+    _link_evaluators(client, ha, agent, ev)
+    hb = _signup(client)
+
+    for agent_uuid, h, status in ((agent, hb, 403), (str(uuid.uuid4()), ha, 404)):
+        r = client.post(
+            f"/agents/{agent_uuid}/evaluators/bulk-unlink",
+            json={"evaluator_ids": [ev]},
+            headers=h,
+        )
+        assert r.status_code == status, r.text
+    # The other workspace's call removed nothing.
+    assert ev in _agent_evaluator_ids(client, ha, agent)
+
 def test_bulk_delete_agents(client):
     h = _signup(client)
     a1 = _create_agent(client, h, f"bd-{uuid.uuid4().hex[:6]}")["uuid"]
@@ -1339,6 +1419,22 @@ def test_enable_rejected_when_only_default_correctness_evaluator_is_linked(clien
     )
 
 
+def test_eligibility_and_enable_with_tool_call_evaluators(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"elig-tool-{uuid.uuid4().hex[:6]}")
+    _unlink_all_evaluators(client, h, agent["uuid"])
+    _disable_trace_scoring(client, h, agent["uuid"])
+    url = f"/agents/{agent['uuid']}/trace-scoring-eligibility"
+
+    tool_call_ev = _create_evaluator(client, h, evaluator_type="tool-call")
+    _link_evaluators(client, h, agent["uuid"], tool_call_ev)
+    assert [e["evaluator_uuid"] for e in client.get(url, headers=h).json()["eligible"]] == [
+        tool_call_ev
+    ]
+    enabled = _set_trace_scoring(client, h, agent["uuid"], True)
+    assert enabled.status_code == 200, enabled.text
+
+
 def test_enable_rejected_for_general_agent_with_only_default_evaluator(client):
     h = _signup(client)
     created = client.post(
@@ -1702,6 +1798,8 @@ def test_a_new_agent_defaults_to_gemini_3_5_flash_lite(monkeypatch):
 
     monkeypatch.delenv("DEFAULT_AGENT_LLM_MODEL", raising=False)
     assert _default_agent_config()["llm"]["model"] == "google/gemini-3.5-flash-lite"
+
+
 def _messages_per_day(agent):
     return (agent["config"].get("talk_to_agent") or {}).get("messages_per_day")
 
@@ -1843,3 +1941,548 @@ def test_chat_link_reports_todays_messages_against_the_agents_own_limit(client):
     )
     assert res.status_code == 200, res.text
     assert _chat_link(client, h, agent["uuid"]).json()["daily_message_limit"] == 7
+
+
+def test_ineligible_reason_docs_show_the_values_the_api_returns():
+    from routers.agents import TraceScoringIneligibleEvaluator
+
+    description = TraceScoringIneligibleEvaluator.model_fields["reason"].description
+    assert "`no_live_version`" in description
+    assert "IneligibleReason" not in description
+
+
+
+def _agent_with_variable_evaluator(client, h):
+    """A `conversation` agent linked to one evaluator declaring `criteria` only."""
+    agent = client.post(
+        "/agents",
+        json={"name": f"tv-{uuid.uuid4().hex[:6]}", "type": "agent"},
+        headers=h,
+    ).json()
+    for linked in client.get(f"/agents/{agent['uuid']}/evaluators", headers=h).json()["items"]:
+        client.delete(f"/agents/{agent['uuid']}/evaluators/{linked['uuid']}", headers=h)
+    ev = _create_evaluator(client, h, variables=[{"name": "criteria"}])
+    client.post(f"/agents/{agent['uuid']}/evaluators", json={"evaluator_ids": [ev]}, headers=h)
+    return agent["uuid"], ev
+
+
+def _put_trace_variables(client, h, agent_uuid, ev, mapping):
+    return client.put(
+        f"/agents/{agent_uuid}/evaluators/{ev}/trace-variables",
+        json={"trace_variables": mapping},
+        headers=h,
+    )
+
+
+def _listed_trace_variables(client, h, agent_uuid, ev):
+    items = client.get(f"/agents/{agent_uuid}/evaluators", headers=h).json()["items"]
+    return next(e for e in items if e["uuid"] == ev)["trace_variables"]
+
+
+def test_trace_variables_saved_read_back_and_cleared(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+    mapping = {"criteria": "metadata.expert_answer"}
+    r = _put_trace_variables(client, h, agent_uuid, ev, mapping)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"trace_variables": mapping}
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == mapping
+
+    listed = client.get("/evaluators", headers=h).json()["items"]
+    assert "trace_variables" not in next(e for e in listed if e["uuid"] == ev)
+
+    r = _put_trace_variables(client, h, agent_uuid, ev, {})
+    assert r.status_code == 200, r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_removing_an_evaluator_clears_its_trace_variables(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    _put_trace_variables(client, h, agent_uuid, ev, {"criteria": "input"})
+
+    client.delete(f"/agents/{agent_uuid}/evaluators/{ev}", headers=h)
+    client.post(f"/agents/{agent_uuid}/evaluators", json={"evaluator_ids": [ev]}, headers=h)
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_rejects_unknown_source(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": "metadata."})
+    assert r.status_code == 422, r.text
+    assert "metadata." in r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_metadata_key_capped_at_trace_key_limit(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    too_long = "metadata." + "k" * 257
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": too_long})
+    assert r.status_code == 422, r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+    longest = "metadata." + "k" * 256
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": longest})
+    assert r.status_code == 200, r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {"criteria": longest}
+
+
+_FIXED = "fixed:The agent must tell the caller to visit a health centre "
+
+
+def test_trace_variables_saves_a_fixed_value_and_it_makes_the_evaluator_eligible(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": _FIXED})
+    assert r.status_code == 200, r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {"criteria": _FIXED}
+    eligibility = client.get(
+        f"/agents/{agent_uuid}/trace-scoring-eligibility", headers=h
+    ).json()
+    assert [e["evaluator_uuid"] for e in eligibility["eligible"]] == [ev]
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        ("fixed:", "The fixed value for criteria is empty"),
+        ("fixed:  \n ", "The fixed value for criteria is empty"),
+        ("fixed:" + "v" * 10001, "The fixed value for criteria is longer than 10000 characters"),
+    ],
+)
+def test_trace_variables_refuses_a_blank_or_too_long_fixed_value(client, source, message):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"criteria": source})
+    assert r.status_code == 422, r.text
+    assert message in r.text
+    assert "Not a part of a trace" not in r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_rejects_a_variable_left_without_a_value(client):
+    h = _signup(client)
+    agent_uuid, _ = _agent_with_variable_evaluator(client, h)
+    ev = _create_evaluator(client, h, variables=[{"name": "nurse"}, {"name": "reply"}])
+    client.post(f"/agents/{agent_uuid}/evaluators", json={"evaluator_ids": [ev]}, headers=h)
+
+    r = _put_trace_variables(client, h, agent_uuid, ev, {"nurse": "metadata.expert"})
+    assert r.status_code == 400, r.text
+    assert "Missing: reply" in r.json()["detail"]
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+    both = {"nurse": "metadata.expert", "reply": "output.response"}
+    assert _put_trace_variables(client, h, agent_uuid, ev, both).status_code == 200
+    assert _put_trace_variables(client, h, agent_uuid, ev, {}).status_code == 200
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_rejects_undeclared_variable(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(
+        client, h, agent_uuid, ev, {"criteria": "input", "ghost": "input"}
+    )
+    assert r.status_code == 400, r.text
+    assert "ghost" in r.json()["detail"]
+    assert "criteria" not in r.json()["detail"]
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_no_live_version_declares_nothing(client):
+    h = _signup(client)
+    agent_uuid, _ = _agent_with_variable_evaluator(client, h)
+    no_live = db.create_evaluator(
+        name=f"tv-nolive-{uuid.uuid4().hex[:6]}",
+        org_uuid=db.get_agent(agent_uuid)["org_uuid"],
+    )
+    db.add_evaluator_to_agent(agent_uuid, no_live)
+    r = _put_trace_variables(client, h, agent_uuid, no_live, {"criteria": "input"})
+    assert r.status_code == 400, r.text
+
+
+def test_trace_variables_evaluator_not_linked_is_404(client):
+    h = _signup(client)
+    agent_uuid, _ = _agent_with_variable_evaluator(client, h)
+    unlinked = _create_evaluator(client, h, variables=[{"name": "criteria"}])
+    r = _put_trace_variables(client, h, agent_uuid, unlinked, {"criteria": "input"})
+    assert r.status_code == 404, r.text
+
+
+def test_trace_variables_agent_in_another_workspace_is_not_writable(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    r = _put_trace_variables(client, _signup(client), agent_uuid, ev, {"criteria": "input"})
+    assert r.status_code == 403, r.text
+    assert "organization_uuid" not in r.json()
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_accepts_api_key(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    mapping = {"criteria": "metadata.expert_answer"}
+    r = _put_trace_variables(
+        client, {"X-API-Key": _raw_key(client, h)}, agent_uuid, ev, mapping
+    )
+    assert r.status_code == 200, r.text
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == mapping
+
+
+def test_trace_variables_refuses_another_workspace_api_key(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    other_key = _raw_key(client, _signup(client))
+    r = _put_trace_variables(
+        client, {"X-API-Key": other_key}, agent_uuid, ev, {"criteria": "input"}
+    )
+    assert r.status_code == 403, r.text
+    assert "organization_uuid" not in r.json()
+    assert _listed_trace_variables(client, h, agent_uuid, ev) == {}
+
+
+def test_trace_variables_make_evaluator_eligible_and_allow_turning_scoring_on(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    _disable_trace_scoring(client, h, agent_uuid)
+
+    def eligibility():
+        return client.get(
+            f"/agents/{agent_uuid}/trace-scoring-eligibility", headers=h
+        ).json()
+
+    assert [e["reason"] for e in eligibility()["ineligible"]] == [
+        IneligibleReason.DECLARES_VARIABLES
+    ]
+    assert _set_trace_scoring(client, h, agent_uuid, True).status_code == 422
+
+    assert _put_trace_variables(
+        client, h, agent_uuid, ev, {"criteria": "output.response"}
+    ).status_code == 200
+
+    body = eligibility()
+    assert [e["evaluator_uuid"] for e in body["eligible"]] == [ev]
+    assert body["ineligible"] == []
+    r = _set_trace_scoring(client, h, agent_uuid, True)
+    assert r.status_code == 200, r.text
+
+
+def test_duplicate_agent_copies_trace_variables(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    mapping = {"criteria": "metadata.expert_answer"}
+    _put_trace_variables(client, h, agent_uuid, ev, mapping)
+
+    dup = client.post(
+        f"/agents/{agent_uuid}/duplicate",
+        json={"name": f"dup-{uuid.uuid4().hex[:6]}"},
+        headers=h,
+    )
+    assert dup.status_code == 200, dup.text
+    assert _listed_trace_variables(client, h, dup.json()["uuid"], ev) == mapping
+
+
+def _post_trace(client, h, agent_uuid, **overrides):
+    payload = {
+        "agent_id": agent_uuid,
+        "input": [
+            {"role": "user", "content": "How much?"},
+            {"role": "assistant", "content": "For whom?"},
+            {"role": "user", "content": "A child"},
+        ],
+        "output": {"response": "Half a tablet."},
+        "metadata": [{"key": "expert_answer", "value": "Quarter of a tablet."}],
+    }
+    r = client.post("/traces", json={**payload, **overrides}, headers=h)
+    assert r.status_code == 200, r.text
+    return r.json()["uuid"]
+
+
+def _preview(client, h, agent_uuid, trace_id, mapping):
+    return client.post(
+        f"/agents/{agent_uuid}/trace-variables/preview",
+        json={"trace_id": trace_id, "trace_variables": mapping},
+        headers=h,
+    )
+
+
+def test_preview_returns_values_and_nulls_in_request_order(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    trace = _post_trace(client, h, agent)
+
+    r = _preview(
+        client,
+        h,
+        agent,
+        trace,
+        {
+            "z_absent": "metadata.nope",
+            "nurse": "metadata.expert_answer",
+            "asked": "input",
+            "a_reply": "output.response",
+        },
+    )
+
+    assert r.status_code == 200, r.text
+    assert r.json() == {
+        "values": [
+            {"variable": "z_absent", "source": "metadata.nope", "value": None},
+            {
+                "variable": "nurse",
+                "source": "metadata.expert_answer",
+                "value": "Quarter of a tablet.",
+            },
+            {
+                "variable": "asked",
+                "source": "input",
+                "value": "user: How much?\nassistant: For whom?\nuser: A child",
+            },
+            {"variable": "a_reply", "source": "output.response", "value": "Half a tablet."},
+        ]
+    }
+
+
+@pytest.mark.parametrize("source", ["nonsense", "metadata.", ""])
+def test_preview_rejects_a_source_that_is_not_part_of_a_trace(client, source):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    trace = _post_trace(client, h, agent)
+
+    assert _preview(client, h, agent, trace, {"v": source}).status_code == 422
+
+
+def test_preview_refuses_a_trace_or_agent_it_cannot_read(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    sibling = _create_agent(client, h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    sibling_trace = _post_trace(client, h, sibling)
+    other_h = _signup(client)
+    other_agent = _create_agent(client, other_h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    other_trace = _post_trace(client, other_h, other_agent)
+    mapping = {"v": "input"}
+
+    assert _preview(client, h, agent, sibling_trace, mapping).status_code == 404
+    assert _preview(client, h, agent, str(uuid.uuid4()), mapping).status_code == 404
+    assert _preview(client, h, agent, other_trace, mapping).status_code == 404
+    # The handler in main.py answers 403 once a uuid in the path belongs to another workspace.
+    r = _preview(client, h, other_agent, other_trace, mapping)
+    assert r.status_code == 403, r.text
+    assert "organization_uuid" not in r.json()
+    assert _preview(client, h, str(uuid.uuid4()), other_trace, mapping).status_code == 404
+
+
+def test_preview_refuses_an_api_key(client):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    trace = _post_trace(client, h, agent)
+
+    r = _preview(client, {"X-API-Key": _raw_key(client, h)}, agent, trace, {"v": "input"})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"] == "Not authenticated"
+
+
+def test_preview_writes_nothing(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    mapping = {"criteria": "metadata.expert_answer"}
+    assert _put_trace_variables(client, h, agent_uuid, ev, mapping).status_code == 200
+    trace = _post_trace(client, h, agent_uuid)
+
+    def snapshot():
+        with db.get_db_connection() as conn:
+            return [
+                [dict(row) for row in conn.execute(sql, (key,)).fetchall()]
+                for sql, key in (
+                    ("SELECT * FROM traces WHERE uuid = ?", trace),
+                    ("SELECT * FROM trace_eval_runs WHERE trace_uuid = ?", trace),
+                    ("SELECT * FROM agent_evaluators WHERE agent_id = ?", agent_uuid),
+                )
+            ]
+
+    before = snapshot()
+    with patch("subprocess.Popen", side_effect=AssertionError("no AI call")):
+        r = _preview(client, h, agent_uuid, trace, {"criteria": "input"})
+    assert r.status_code == 200, r.text
+    assert snapshot() == before
+
+
+def _values(client, h, agent_uuid, trace_ids, evaluator_ids):
+    return client.post(
+        f"/agents/{agent_uuid}/trace-variables/values",
+        json={"trace_ids": trace_ids, "evaluator_ids": evaluator_ids},
+        headers=h,
+    )
+
+
+def test_values_reads_each_trace_for_each_evaluator_in_request_order(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    _put_trace_variables(client, h, agent_uuid, ev, {"criteria": "feedback.comment"})
+    plain = _create_evaluator(client, h)
+    client.post(f"/agents/{agent_uuid}/evaluators", json={"evaluator_ids": [plain]}, headers=h)
+    with_comment = _post_trace(
+        client, h, agent_uuid, feedback={"is_correct": False, "comment": " Too much "}
+    )
+    without = _post_trace(client, h, agent_uuid)
+
+    r = _values(client, h, agent_uuid, [without, with_comment], [ev, plain])
+
+    assert r.status_code == 200, r.text
+    entry = {"variable": "criteria", "source": "feedback.comment"}
+    # The same preview GET /traces rows carry: the last user message.
+    assert {i["input_preview"] for i in r.json()["items"]} == {"A child"}
+    assert [
+        {k: v for k, v in item.items() if k != "input_preview"}
+        for item in r.json()["items"]
+    ] == [
+        {"trace_id": without, "evaluator_id": ev, "values": [{**entry, "value": None}]},
+        {"trace_id": without, "evaluator_id": plain, "values": []},
+        {
+            "trace_id": with_comment,
+            "evaluator_id": ev,
+            "values": [{**entry, "value": "Too much"}],
+        },
+        {"trace_id": with_comment, "evaluator_id": plain, "values": []},
+    ]
+
+
+def test_values_returns_the_fixed_value_for_every_trace(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    _put_trace_variables(client, h, agent_uuid, ev, {"criteria": _FIXED})
+    traces = [_post_trace(client, h, agent_uuid), _post_trace(client, h, agent_uuid)]
+
+    r = _values(client, h, agent_uuid, traces, [ev])
+
+    assert r.status_code == 200, r.text
+    assert [item["values"] for item in r.json()["items"]] == [
+        [{"variable": "criteria", "source": _FIXED, "value": _FIXED[len("fixed:"):]}]
+    ] * 2
+
+
+def test_values_refuses_an_evaluator_unlinked_or_without_sources(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    unlinked = _create_evaluator(client, h)
+    trace = _post_trace(client, h, agent_uuid)
+
+    r = _values(client, h, agent_uuid, [trace], [ev, unlinked])
+
+    assert r.status_code == 400, r.text
+    unset, not_linked = r.json()["detail"]["evaluators"]
+    assert unset.endswith("for: criteria.")
+    assert unlinked in not_linked
+
+
+def test_values_lists_traces_it_cannot_find(client):
+    h = _signup(client)
+    agent_uuid, ev = _agent_with_variable_evaluator(client, h)
+    _put_trace_variables(client, h, agent_uuid, ev, {"criteria": "input"})
+    sibling = _create_agent(client, h, f"pv-{uuid.uuid4().hex[:6]}")["uuid"]
+    own = _post_trace(client, h, agent_uuid)
+    sibling_trace = _post_trace(client, h, sibling)
+    unknown = str(uuid.uuid4())
+
+    r = _values(client, h, agent_uuid, [own, sibling_trace, unknown], [ev])
+
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"]["trace_ids"] == [sibling_trace, unknown]
+
+
+def _knowledge_base(client, h, agent_uuid):
+    config = client.get(f"/agents/{agent_uuid}", headers=h).json()["config"]
+    return config.get("knowledge_base")
+
+
+def test_an_agent_saves_its_knowledge_base(client):
+    h = _signup(client)
+    created = client.post(
+        "/agents",
+        json={
+            "name": f"kb-{uuid.uuid4().hex[:6]}",
+            "type": "agent",
+            "config": {"knowledge_base": {"text": "Open 9 to 5."}},
+        },
+        headers=h,
+    )
+    assert created.status_code == 200, created.text
+    assert _knowledge_base(client, h, created.json()["uuid"]) == {"text": "Open 9 to 5."}
+
+
+def test_a_knowledge_base_over_the_limit_is_refused(client):
+    from utils import KNOWLEDGE_BASE_MAX_CHARS
+
+    h = _signup(client)
+    too_long = {"knowledge_base": {"text": "a" * (KNOWLEDGE_BASE_MAX_CHARS + 1)}}
+    created = client.post(
+        "/agents",
+        json={"name": f"kb-{uuid.uuid4().hex[:6]}", "type": "agent", "config": too_long},
+        headers=h,
+    )
+    assert created.status_code == 422
+    assert created.json()["detail"] == (
+        f"The knowledge base is 1 character over the limit of {KNOWLEDGE_BASE_MAX_CHARS:,}. Shorten it to save."
+    )
+
+    agent = _create_agent(client, h, f"kb-{uuid.uuid4().hex[:6]}")
+    at_limit = {"knowledge_base": {"text": "a" * KNOWLEDGE_BASE_MAX_CHARS}}
+    assert client.put(f"/agents/{agent['uuid']}", json={"config": at_limit}, headers=h).status_code == 200
+    refused = client.put(f"/agents/{agent['uuid']}", json={"config": too_long}, headers=h)
+    assert refused.status_code == 422
+    much_too_long = {"knowledge_base": {"text": "a" * (KNOWLEDGE_BASE_MAX_CHARS + 1249)}}
+    detail = client.put(
+        f"/agents/{agent['uuid']}", json={"config": much_too_long}, headers=h
+    ).json()["detail"]
+    assert detail.startswith("The knowledge base is 1,249 characters over the limit")
+    assert _knowledge_base(client, h, agent["uuid"]) == at_limit["knowledge_base"]
+
+
+@pytest.mark.parametrize("bad", ["Open 9 to 5.", 5, [], {"text": 5}, {"text": None}])
+def test_a_knowledge_base_that_is_not_an_object_with_text_is_refused(client, bad):
+    h = _signup(client)
+    agent = _create_agent(client, h, f"kb-{uuid.uuid4().hex[:6]}")
+    r = client.put(
+        f"/agents/{agent['uuid']}",
+        json={"config": {"knowledge_base": bad}},
+        headers=h,
+    )
+    assert r.status_code == 422, (bad, r.text)
+
+
+def test_a_config_update_without_the_key_keeps_the_knowledge_base(client):
+    """A config body replaces the stored config, so a client that does not know
+    the key must not wipe the knowledge base by saving something else."""
+    h = _signup(client)
+    agent = _create_agent(client, h, f"kb-{uuid.uuid4().hex[:6]}")
+    client.put(
+        f"/agents/{agent['uuid']}",
+        json={"config": {"system_prompt": "Be brief.", "knowledge_base": {"text": "Open 9 to 5."}}},
+        headers=h,
+    )
+
+    moved = client.put(
+        f"/agents/{agent['uuid']}", json={"config": {"system_prompt": "Be kind."}}, headers=h
+    )
+    assert moved.status_code == 200, moved.text
+    assert _knowledge_base(client, h, agent["uuid"]) == {"text": "Open 9 to 5."}
+
+    cleared = client.put(
+        f"/agents/{agent['uuid']}",
+        json={"config": {"system_prompt": "Be kind.", "knowledge_base": {"text": ""}}},
+        headers=h,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert _knowledge_base(client, h, agent["uuid"]) == {"text": ""}
+
+
+def test_the_config_docs_state_the_knowledge_base_limit_from_the_constant():
+    from routers.agents import _AGENT_CONFIG_DESCRIPTION
+    from utils import KNOWLEDGE_BASE_MAX_CHARS
+
+    assert f"At most {KNOWLEDGE_BASE_MAX_CHARS:,} characters" in _AGENT_CONFIG_DESCRIPTION
+    assert "{knowledge_base_max_chars}" not in _AGENT_CONFIG_DESCRIPTION

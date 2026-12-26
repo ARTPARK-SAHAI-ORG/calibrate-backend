@@ -509,6 +509,91 @@ def test_annotation_eval_run_job_end_to_end_with_fake_cli(task_type):
     assert all(r["item_id"] == "item-1" for r in created)
 
 
+@pytest.mark.parametrize("task_type", ["llm", "llm-general"])
+def test_annotation_eval_tool_call_rows_pair_with_their_evaluators_with_fake_cli(
+    task_type,
+):
+    """A task with both kinds of row: each row is judged only by its own
+    evaluator, so only those pairs are stored and the run keeps its metrics."""
+    from annotation_eval_runner import _run_job
+
+    def resolved(uuid, evaluator_type):
+        return {
+            "uuid": uuid,
+            "name": uuid,
+            "judge_model": "gpt",
+            "system_prompt": "judge",
+            "output_type": "binary",
+            "output_config": {},
+            "variables": [],
+            "variable_values": {},
+            "kind": "single",
+            "data_type": "text",
+            "evaluator_type": evaluator_type,
+            "_evaluator_version_id": f"ver-{uuid}",
+        }
+
+    calls = [{"tool": "book", "arguments": {"seats": 2}}]
+    tool_call_payload = (
+        {"chat_history": [{"role": "user", "content": "hi"}], "agent_response": ""}
+        if task_type == "llm"
+        else {"input": "q", "output": ""}
+    )
+    items = [
+        {"uuid": "reply", "payload": _ANNOTATION_CASES[task_type]},
+        {
+            "uuid": "tool",
+            "payload": {
+                **tool_call_payload,
+                "actual_tool_calls": calls,
+                "expected_tool_calls": calls,
+            },
+        },
+    ]
+    created = []
+    updates = []
+
+    with patch.dict(os.environ, {"FAKE_AI_PROVIDERS": "1"}), patch(
+        "annotation_eval_runner.get_annotation_task", return_value={"type": task_type}
+    ), patch(
+        "annotation_eval_runner.get_eval_job_items", return_value=items
+    ), patch(
+        "annotation_eval_runner.get_job",
+        return_value={"status": "in_progress", "details": {}},
+    ), patch("annotation_eval_runner._persist_pgid"), patch(
+        "annotation_eval_runner.snapshot_eval_job_items"
+    ), patch(
+        "annotation_eval_runner.create_evaluator_runs",
+        side_effect=lambda runs: created.extend(runs),
+    ), patch(
+        "annotation_eval_runner.update_job",
+        side_effect=lambda *a, **k: updates.append(k),
+    ), patch("annotation_eval_runner.try_start_queued_job"), patch(
+        "annotation_eval_runner.get_s3_client", return_value=MagicMock()
+    ), patch(
+        "annotation_eval_runner.get_s3_output_config", return_value="bucket"
+    ), patch(
+        "annotation_eval_runner.upload_file_to_s3"
+    ), patch(
+        "annotation_eval_runner.time.sleep"
+    ):
+        _run_job(
+            "j-1",
+            "task-1",
+            "u-1",
+            [resolved("ev-reply", task_type), resolved("ev-tool", "tool-call")],
+            item_ids=None,
+        )
+
+    done = next(u for u in updates if u.get("status") == "done")
+    assert done["details"]["metrics"]
+    assert {(r["item_id"], r["evaluator_id"]) for r in created} == {
+        ("reply", "ev-reply"),
+        ("tool", "ev-tool"),
+    }
+    assert all(r["status"] == "completed" for r in created)
+
+
 @pytest.mark.parametrize(
     "interaction_type,evaluator_type,trace",
     [
@@ -521,6 +606,22 @@ def test_annotation_eval_run_job_end_to_end_with_fake_cli(task_type):
             },
         ),
         ("general", "llm-general", {"input": "summarize", "output": {"response": "done"}}),
+        (
+            "conversation",
+            "tool-call",
+            {
+                "input": [{"role": "user", "content": "hi"}],
+                "output": {"response": None, "tool_calls": [{"tool": "book"}]},
+            },
+        ),
+        (
+            "general",
+            "tool-call",
+            {
+                "input": "summarize",
+                "output": {"response": None, "tool_calls": [{"tool": "book"}]},
+            },
+        ),
     ],
 )
 def test_trace_scoring_claim_and_settle_end_to_end_with_fake_cli(
@@ -549,6 +650,24 @@ def test_trace_scoring_claim_and_settle_end_to_end_with_fake_cli(
     )
     db.set_evaluator_live_version(ev_uuid, version["uuid"])
     db.add_evaluator_to_agent(agent_uuid, ev_uuid)
+    mapped_uuid = db.create_evaluator(
+        name=f"nurse-{os.urandom(4).hex()}",
+        evaluator_type=evaluator_type,
+        output_type="binary",
+        owner_user_id=user_uuid,
+        org_uuid=org_uuid,
+    )
+    mapped_version = db.create_evaluator_version(
+        mapped_uuid,
+        judge_model="m",
+        system_prompt="compare with {{nurse_reply}}",
+        variables=[{"name": "nurse_reply"}],
+    )
+    db.set_evaluator_live_version(mapped_uuid, mapped_version["uuid"])
+    db.add_evaluator_to_agent(agent_uuid, mapped_uuid)
+    db.set_agent_evaluator_trace_variables(
+        agent_uuid, mapped_uuid, {"nurse_reply": "metadata.expert_answer"}
+    )
 
     agent = db.get_agent(agent_uuid)
     row = db.create_trace_with_eval_run(
@@ -557,6 +676,7 @@ def test_trace_scoring_claim_and_settle_end_to_end_with_fake_cli(
         max_scored_traces=1_000_000,
         batch_size=20,
         wait_seconds=0,
+        metadata=[{"key": "expert_answer", "value": "Give fluids."}],
         **trace,
     )
 
@@ -575,10 +695,13 @@ def test_trace_scoring_claim_and_settle_end_to_end_with_fake_cli(
     settled = db.get_trace_eval_run(run["uuid"])
     assert settled["status"] == ts.TraceEvalRunStatus.COMPLETED.value, settled["error"]
     scores = db.get_trace_eval_scores(run["uuid"])
-    assert [(s["evaluator_uuid"], s["value"], s["output_type"]) for s in scores] == [
-        (ev_uuid, 1, "binary")
-    ]
-    assert scores[0]["evaluator_version_id"] == version["uuid"]
+    assert {
+        (s["evaluator_uuid"], s["evaluator_version_id"], s["value"], s["output_type"])
+        for s in scores
+    } == {
+        (ev_uuid, version["uuid"], 1, "binary"),
+        (mapped_uuid, mapped_version["uuid"], 1, "binary"),
+    }
 
 
 def test_provider_status_run_check_short_circuits_under_flag():

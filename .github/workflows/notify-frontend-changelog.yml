@@ -1,0 +1,39 @@
+name: Notify frontend changelog
+
+# Tells calibrate-frontend that a release reached production, so its changelog
+# workflow (changelog.yml over there) writes a line for every pull request in
+# that release that a person using the app would notice.
+#
+# This only says which release went out. Over there it works out which pull
+# requests that covers, by comparing with the last release that reached
+# production, and leaves out any the changelog already says.
+#
+# Redeploy to Production does not fire this: it ships an image that is already
+# live, so there is nothing new to say.
+on:
+  workflow_run:
+    workflows: ["Deploy to Production"]
+    types: [completed]
+
+jobs:
+  notify:
+    # Anyone who forks this repo gets a copy of this file. The repository check
+    # keeps their deploys from writing to our changelog.
+    if: github.event.workflow_run.conclusion == 'success' && github.repository == 'ARTPARK-SAHAI-ORG/calibrate-backend'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tell calibrate-frontend what shipped
+        env:
+          # A fine-grained personal access token with Contents: write on
+          # ARTPARK-SAHAI-ORG/calibrate-frontend only. The token a workflow gets
+          # by default cannot reach another repository.
+          TOKEN: ${{ secrets.FRONTEND_DISPATCH_TOKEN }}
+          # Deploy to Production runs on a published release, so the branch
+          # GitHub records for that run is the release tag, such as v0.0.169.
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/ARTPARK-SAHAI-ORG/calibrate-frontend/dispatches \
+            -d "{\"event_type\":\"backend-deployed\",\"client_payload\":{\"tag\":\"$TAG\"}}"
