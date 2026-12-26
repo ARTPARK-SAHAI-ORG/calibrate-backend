@@ -1030,21 +1030,96 @@ def presign_audio_path(
 ANNOTATION_AUDIO_URL_EXPIRY_SECONDS = 12 * 3600
 
 
+def messages_with_file(payload: Any) -> List[Dict[str, Any]]:
+    """Every message of an annotation item that carries a `file`."""
+    if not isinstance(payload, dict):
+        return []
+    messages = [
+        *(payload.get("chat_history") or []),
+        *(payload.get("transcript") or []),
+        *(payload.get(key) for key in ("input", "agent_response", "output")),
+    ]
+    return [
+        m for m in messages if isinstance(m, dict) and isinstance(m.get("file"), dict)
+    ]
+
+
+ITEM_FILES_FOLDER = "annotation-files/"
+
+
+def item_file_prefix(org_uuid: str) -> str:
+    """Folder holding the files one workspace uploaded for its annotation items."""
+    return f"{ITEM_FILES_FOLDER}{org_uuid}/"
+
+
+def claim_item_files(payload: Dict[str, Any], org_uuid: str) -> None:
+    """Keep only a workspace's own storage key on each file of an item, in place.
+
+    Reads sign whatever key is stored, so a key outside the workspace's folder
+    would hand out another workspace's file. Raises ValueError on one."""
+    for message in messages_with_file(payload):
+        path = message["file"]["path"]
+        if not path.startswith(item_file_prefix(org_uuid)) or ".." in path:
+            raise ValueError(path)
+        message["file"].pop("url", None)
+
+
+def sign_item_files(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Add a fresh `url` beside the stored `path` of every file, in place."""
+    for item in items:
+        for message in messages_with_file(item.get("payload")):
+            path = message["file"].get("path")
+            # Older items may hold an unrelated `file` a client put on a message.
+            if str(path).startswith(ITEM_FILES_FOLDER):
+                message["file"]["url"] = generate_presigned_download_url(
+                    path, expiration=ANNOTATION_AUDIO_URL_EXPIRY_SECONDS
+                )
+    return items
+
+
+def why_evaluators_cannot_run(item: Dict[str, Any]) -> Optional[str]:
+    """The reason an item cannot be judged, or None when it can.
+
+    Evaluators read text only. A voice note is readable when its message's
+    `content` holds the transcript."""
+    kinds = {
+        message["file"].get("type")
+        for message in messages_with_file(item.get("payload"))
+        if message["file"].get("type") != "audio"
+        or not (message.get("content") or "").strip()
+    }
+    names = [
+        name
+        for kind, name in (
+            ("image", "images"),
+            ("video", "videos"),
+            ("audio", "voice notes without a transcript"),
+        )
+        if kind in kinds
+    ]
+    if not names:
+        return None
+    listed = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+    return f"The evaluator cannot run on this item because it has one or more {listed}"
+
+
 def presign_annotation_items_audio(
     items: List[Dict[str, Any]],
     task_type: Optional[str],
     expiration: int = ANNOTATION_AUDIO_URL_EXPIRY_SECONDS,
 ) -> List[Dict[str, Any]]:
-    """For a `tts` annotation task, replace each item's stored `payload.audio_path`
+    """Sign every file in the items' messages, and for a `tts` annotation task
+    replace each item's stored `payload.audio_path`
     (an S3 key/URI, never a persisted signed URL) with a freshly presigned
     download URL so the clip plays in the browser.
 
     Mutates the item payloads in place and returns the same list. No-op for
-    non-tts tasks or items whose payload carries no `audio_path`, so it is safe
+    items with neither files nor `audio_path`, so it is safe
     to call on every annotation-item read path. Signing on read (rather than
     storing a URL) keeps frozen evaluator-run snapshots replayable — the key
     never expires, only the URL minted per request does.
     """
+    sign_item_files(items)
     if task_type != "tts":
         return items
     for item in items:

@@ -55,6 +55,7 @@ from utils import (
     get_s3_output_config,
     is_job_timed_out,
     is_tool_call_row,
+    why_evaluators_cannot_run,
     judge_turn,
     kill_process_group,
     message_text,
@@ -1105,6 +1106,37 @@ def _store_scored_runs(runs: List[Dict[str, Any]], seen: set) -> int:
     return len(fresh)
 
 
+def _split_unjudgeable(
+    items: List[Dict[str, Any]],
+    evaluators_resolved: List[Dict[str, Any]],
+    job_uuid: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """The items evaluators can read, and one `evaluator_runs` row holding the
+    reason for each evaluator that would have judged the others.
+
+    The row has no `value.value`, which is what keeps it out of every score
+    and agreement number."""
+    judged: List[Dict[str, Any]] = []
+    skipped_runs: List[Dict[str, Any]] = []
+    for item in items:
+        reason = why_evaluators_cannot_run(item)
+        if not reason:
+            judged.append(item)
+            continue
+        skipped_runs += [
+            {
+                "job_id": job_uuid,
+                "item_id": item["uuid"],
+                "evaluator_id": ev["uuid"],
+                "evaluator_version_id": ev["_evaluator_version_id"],
+                "value": {"skipped": True, "reasoning": reason},
+                "status": "completed",
+            }
+            for ev in evaluators_fitting_row(evaluators_resolved, is_tool_call_row(item))
+        ]
+    return judged, skipped_runs
+
+
 def _discard_partial_runs(job_uuid: str) -> None:
     """Drop whatever a failed run stored while it was in flight. Never raises
     — the caller is already handling a failure.
@@ -1343,6 +1375,17 @@ def _run_job(
                 )
 
         task_type = task.get("type", "stt")
+        submitted_count = len(items)
+        items, skipped_runs = _split_unjudgeable(items, evaluators_resolved, job_uuid)
+        if not items:
+            clear_evaluator_runs_for_job(job_uuid)
+            create_evaluator_runs(skipped_runs)
+            update_job(
+                job_uuid,
+                status=TaskStatus.DONE.value,
+                details={"item_count": submitted_count, "completed_at": utc_now()},
+            )
+            return
 
         with tempfile.TemporaryDirectory() as temp_dir:
             tmp = Path(temp_dir)
@@ -1443,6 +1486,7 @@ def _run_job(
                 runs_to_insert = parse_results_for_task_type(
                     task_type, output_dir, evaluators_resolved, job_uuid, items=items
                 )
+                runs_to_insert += skipped_runs
                 metrics = _read_metrics_json(output_dir)
                 # The finished files are the authority: anything stored in
                 # flight was read while calibrate was still appending, so its
@@ -1475,7 +1519,7 @@ def _run_job(
                     details={
                         "s3_prefix": s3_prefix,
                         "metrics": metrics,
-                        "item_count": len(items),
+                        "item_count": submitted_count,
                         "completed_at": utc_now(),
                     },
                 )

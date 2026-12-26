@@ -920,7 +920,9 @@ def get_public_annotation_eval(
         details=public_details,
         evaluators=evaluators_block,
         item_count=details.get("item_count"),
-        items=get_eval_job_items(job["uuid"]),
+        items=presign_annotation_items_audio(
+            get_eval_job_items(job["uuid"]), task["type"]
+        ),
         # Per-run `evaluator` / `evaluator_version` blobs are intentionally
         # not surfaced — `(evaluator_id, evaluator_version_id)` on each run
         # keys back into the top-level evaluators[] block.
