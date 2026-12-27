@@ -42,6 +42,7 @@ from db import (
     create_annotation_job,
     get_annotation_job,
     get_jobs_for_task,
+    get_finished_items_by_job,
     get_jobs_for_task_detailed,
     get_job_items,
     get_evaluator_ids_for_job,
@@ -78,7 +79,6 @@ from annotation_eval_runner import (
     DatasetBuildError,
     _resolve_evaluator_dicts,
     build_dataset_for_task_type,
-    required_evaluator_ids_for_item,
     start_annotation_eval_job,
 )
 from annotation_metrics import KappaFields
@@ -1874,21 +1874,8 @@ def bulk_create_items(
                     evaluator_id=evaluator_id,
                 )
                 any_annotation_written = True
-        # Auto-complete contract: every REQUIRED slot an item actually shows
-        # must have a row, and every item must carry at least one judgement
-        # (so a job whose evaluators are all optional still needs the
-        # annotator to visit each item). A tool-call row shows only tool-call
-        # evaluators, every other row shows every other evaluator
-        # (required_evaluator_ids_for_item). Same source of truth as the
-        # public-form auto-complete path — see also the snapshot-mismatch gate
-        # above, which measures against the full snapshot instead.
-        required_evaluators = [ev for ev in job_evaluators if not ev["is_optional"]]
         items_fully_annotated = all(
-            it.annotations
-            and required_evaluator_ids_for_item(
-                {"payload": payloads[i]}, required_evaluators
-            ).issubset(set(it.annotations.keys()))
-            for i, it in enumerate(payload.items)
+            get_finished_items_by_job([job_uuid])[job_uuid].values()
         )
         if any_annotation_written and items_fully_annotated:
             update_annotation_job_status(

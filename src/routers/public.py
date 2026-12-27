@@ -39,6 +39,7 @@ from db import (
     get_evaluator_ids_for_job,
     get_evaluators_for_job,
     get_annotator,
+    get_finished_items_by_job,
     get_job_items,
     get_annotations_for_job,
     upsert_annotation,
@@ -127,10 +128,8 @@ from routers.annotation_tasks import (
     _human_agreement_for_run,
     _shape_eval_job_for_response,
 )
-from annotation_metrics import cannot_rate_reason
 from annotation_eval_runner import (
     ANNOTATION_EVAL_JOB_TYPE,
-    required_evaluator_ids_for_item,
 )
 
 logger = logging.getLogger(__name__)
@@ -1169,45 +1168,10 @@ def upsert_public_annotations(
     if job["status"] == "pending" and saved_uuids:
         update_annotation_job_status(job["uuid"], "in_progress")
 
-    # Auto-complete: every required slot each item actually shows must have a
-    # row, and every item must carry at least one judgement. A tool-call row
-    # shows only tool-call evaluators, every other row shows every other
-    # evaluator (required_evaluator_ids_for_item). The second condition is
-    # what makes a job whose evaluators are all optional still
-    # require the annotator to visit each item, rather than completing on the
-    # first save. We re-check on every save (including post-completion edits)
-    # so the status remains accurate: removing a required answer moves a
-    # completed job back to `in_progress` and clears `completed_at`, which is
-    # set again when the job is next fully filled.
-    # Both the items AND the evaluator set are read from the job's snapshot
-    # so post-creation link/unlink on the parent task can't shift the
-    # completion bar under the annotator. An item marked as one the annotator
-    # cannot rate needs no answers.
-    job_items = get_job_items(job["uuid"])
-    required_evaluators = [
-        ev for ev in get_evaluators_for_job(job["uuid"]) if not ev["is_optional"]
-    ]
-    job_annotations = get_annotations_for_job(job["uuid"])
-    annotated_pairs = {
-        (a["item_id"], a.get("evaluator_id"))
-        for a in job_annotations
-        if a.get("evaluator_id") is not None
-    }
-    cannot_rate_item_ids = {
-        a["item_id"] for a in job_annotations if cannot_rate_reason(a) is not None
-    }
-    expected_pairs = {
-        (it["uuid"], ev_id)
-        for it in job_items
-        if it["uuid"] not in cannot_rate_item_ids
-        for ev_id in required_evaluator_ids_for_item(it, required_evaluators)
-    }
-    items_touched = {a["item_id"] for a in job_annotations}
-    completed = (
-        bool(job_items)
-        and expected_pairs.issubset(annotated_pairs)
-        and all(it["uuid"] in items_touched for it in job_items)
-    )
+    # Re-checked on every save, including edits after completion: removing a
+    # required answer moves a completed job back to `in_progress` and clears
+    # `completed_at`, which is set again when the job is next fully filled.
+    completed = all(get_finished_items_by_job([job["uuid"]])[job["uuid"]].values())
     if completed and job["status"] != "completed":
         update_annotation_job_status(
             job["uuid"], "completed", set_completed_at=True

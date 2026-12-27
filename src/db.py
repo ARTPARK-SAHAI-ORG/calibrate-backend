@@ -13,6 +13,7 @@ import trace_scoring
 from utils import (
     TOOL_CALL_EVALUATOR_TYPE,
     env_int,
+    evaluators_fitting_row,
     is_tool_call_row,
     trace_scoring_enabled,
     utc_now,
@@ -10322,13 +10323,85 @@ def get_jobs_for_task(task_id: str) -> List[Dict[str, Any]]:
         return [_parse_annotation_job_row(r) for r in cursor.fetchall()]
 
 
+def get_finished_items_by_job(job_uuids: List[str]) -> Dict[str, Dict[str, bool]]:
+    """`{job_uuid: {item_uuid: finished}}` over every item of each job.
+
+    The one rule for when an item is finished, behind both a labelling job's
+    status and its progress count. The annotator marked it as one they cannot
+    rate, or they saved at least one entry on it (a comment counts) and answered
+    every required evaluator that fits it (`evaluators_fitting_row`). Items and
+    evaluators are the job's own snapshot, so later changes to the task do not
+    move it."""
+    jobs = (json.dumps(job_uuids),)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        required: Dict[str, List[Dict[str, Any]]] = {}
+        for r in cursor.execute(
+            """
+            SELECT je.job_id, e.uuid, e.evaluator_type, e.source_default_slug
+              FROM annotation_job_evaluators je
+              JOIN evaluators e ON e.uuid = je.evaluator_id
+             WHERE je.job_id IN (SELECT value FROM json_each(?)) AND je.is_optional = 0
+            """,
+            jobs,
+        ):
+            required.setdefault(r["job_id"], []).append(dict(r))
+
+        # `_backfill_repoint_default_job_snapshots` moved old jobs from the shared
+        # default evaluators to the workspace's copies but left their answers on
+        # the defaults, so an answer also counts under its default's slug.
+        answered: Dict[Tuple[str, str], Set[Optional[str]]] = {}
+        cannot_rate: Set[Tuple[str, str]] = set()
+        for r in cursor.execute(
+            """
+            SELECT a.job_id, a.item_id, a.evaluator_id, e.slug,
+                   a.evaluator_id IS NULL AND json_extract(a.value, '$.cannot_rate') = 1
+                       AS cannot_rate
+              FROM annotations a
+              LEFT JOIN evaluators e ON e.uuid = a.evaluator_id
+             WHERE a.job_id IN (SELECT value FROM json_each(?)) AND a.deleted_at IS NULL
+            """,
+            jobs,
+        ):
+            slot = (r["job_id"], r["item_id"])
+            answered.setdefault(slot, set()).update((r["evaluator_id"], r["slug"]))
+            if r["cannot_rate"]:
+                cannot_rate.add(slot)
+
+        finished: Dict[str, Dict[str, bool]] = {job_uuid: {} for job_uuid in job_uuids}
+        for r in cursor.execute(
+            "SELECT job_id, item_id AS uuid, payload FROM annotation_job_items "
+            "WHERE job_id IN (SELECT value FROM json_each(?))",
+            jobs,
+        ):
+            slot = (r["job_id"], r["uuid"])
+            finished[r["job_id"]][r["uuid"]] = slot in cannot_rate or (
+                slot in answered
+                and all(
+                    ev["uuid"] in answered[slot]
+                    or (ev["source_default_slug"] or ev["uuid"]) in answered[slot]
+                    for ev in evaluators_fitting_row(
+                        required.get(r["job_id"], []),
+                        _parse_annotation_item_row(r)["is_tool_call"],
+                    )
+                )
+            )
+        return finished
+
+
+def _with_item_progress(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    finished = get_finished_items_by_job([j["uuid"] for j in jobs])
+    for j in jobs:
+        items = finished[j["uuid"]]
+        j["item_count"] = len(items)
+        j["completed_item_count"] = sum(items.values())
+    return jobs
+
+
 def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
     """Jobs for a task with annotator info + item progress counts.
 
-    Progress is reported as `completed_item_count / item_count`, where an item
-    is "completed" when every evaluator linked to the task has a non-null
-    annotation on it for this job, or when the annotator marked it as one they
-    cannot rate. Other row-level annotations (`evaluator_id IS NULL`) do not count.
+    See `get_finished_items_by_job` for which items count as completed.
     """
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -10342,31 +10415,7 @@ def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
                 j.public_token  AS public_token,
                 j.status        AS status,
                 j.created_at    AS created_at,
-                j.completed_at  AS completed_at,
-                (SELECT COUNT(*) FROM annotation_job_items ji WHERE ji.job_id = j.uuid) AS item_count,
-                (SELECT COUNT(*) FROM (
-                    SELECT a.item_id
-                      FROM annotations a
-                     WHERE a.job_id = j.uuid
-                       AND a.evaluator_id IS NOT NULL
-                       AND a.deleted_at IS NULL
-                     GROUP BY a.item_id
-                    HAVING COUNT(DISTINCT a.evaluator_id) >= (
-                        -- Denominator is the JOB's snapshotted evaluator set,
-                        -- not the task's live linked set — so post-creation
-                        -- link/unlink can't shift `completed_item_count` away
-                        -- from the auto-complete contract.
-                        SELECT COUNT(*) FROM annotation_job_evaluators je
-                         WHERE je.job_id = j.uuid
-                    )
-                    UNION
-                    SELECT a.item_id
-                      FROM annotations a
-                     WHERE a.job_id = j.uuid
-                       AND a.evaluator_id IS NULL
-                       AND a.deleted_at IS NULL
-                       AND json_extract(a.value, '$.cannot_rate') = 1
-                )) AS completed_item_count
+                j.completed_at  AS completed_at
               FROM annotation_jobs j
               JOIN annotators an ON an.uuid = j.annotator_id
              WHERE j.task_id = ? AND j.deleted_at IS NULL
@@ -10374,7 +10423,8 @@ def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
             """,
             (task_id,),
         )
-        return [dict(r) for r in cursor.fetchall()]
+        jobs = [dict(r) for r in cursor.fetchall()]
+    return _with_item_progress(jobs)
 
 
 def get_annotation_job_by_token(token: str) -> Optional[Dict[str, Any]]:
@@ -10506,8 +10556,7 @@ def get_job_counts_for_org_annotators(org_uuid: str) -> Dict[str, int]:
 def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
     """Jobs for an annotator with task name + item progress counts.
 
-    See `get_jobs_for_task_detailed` for the `completed_item_count` /
-    `item_count` semantics.
+    See `get_finished_items_by_job` for which items count as completed.
     """
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -10520,31 +10569,7 @@ def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
                 j.public_token  AS public_token,
                 j.status        AS status,
                 j.created_at    AS created_at,
-                j.completed_at  AS completed_at,
-                (SELECT COUNT(*) FROM annotation_job_items ji WHERE ji.job_id = j.uuid) AS item_count,
-                (SELECT COUNT(*) FROM (
-                    SELECT a.item_id
-                      FROM annotations a
-                     WHERE a.job_id = j.uuid
-                       AND a.evaluator_id IS NOT NULL
-                       AND a.deleted_at IS NULL
-                     GROUP BY a.item_id
-                    HAVING COUNT(DISTINCT a.evaluator_id) >= (
-                        -- Denominator is the JOB's snapshotted evaluator set,
-                        -- not the task's live linked set — so post-creation
-                        -- link/unlink can't shift `completed_item_count` away
-                        -- from the auto-complete contract.
-                        SELECT COUNT(*) FROM annotation_job_evaluators je
-                         WHERE je.job_id = j.uuid
-                    )
-                    UNION
-                    SELECT a.item_id
-                      FROM annotations a
-                     WHERE a.job_id = j.uuid
-                       AND a.evaluator_id IS NULL
-                       AND a.deleted_at IS NULL
-                       AND json_extract(a.value, '$.cannot_rate') = 1
-                )) AS completed_item_count
+                j.completed_at  AS completed_at
               FROM annotation_jobs j
               JOIN annotation_tasks t ON t.uuid = j.task_id
              WHERE j.annotator_id = ?
@@ -10554,7 +10579,8 @@ def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
             """,
             (annotator_id,),
         )
-        return [dict(r) for r in cursor.fetchall()]
+        jobs = [dict(r) for r in cursor.fetchall()]
+    return _with_item_progress(jobs)
 
 
 # ============ Evaluator runs (annotation feature) ============
