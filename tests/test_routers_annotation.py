@@ -5322,6 +5322,127 @@ def test_cannot_rate_alone_completes_a_job_and_removing_it_reopens(client):
     assert progress() == ("in_progress", 0)
 
 
+def _status_and_progress(client, h, task_uuid, job):
+    """The job's status and finished-item count, the same on the task and the annotator page."""
+    pages = [f"/annotation-tasks/{task_uuid}", f"/annotators/{job['annotator_id']}"]
+    seen = []
+    for page in pages:
+        jobs = client.get(page, headers=h).json()["jobs"]
+        found = next(j for j in jobs if j["uuid"] == job["uuid"])
+        seen.append((found["status"], found["completed_item_count"], found["item_count"]))
+    assert seen[0] == seen[1]
+    return seen[0]
+
+
+def _job_on(client, h, task_uuid, item_ids):
+    annotator = client.post(
+        "/annotators", json={"name": f"a-{uuid.uuid4().hex[:6]}"}, headers=h
+    ).json()["uuid"]
+    return client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [annotator], "item_ids": item_ids},
+        headers=h,
+    ).json()["jobs"][0]
+
+
+def test_progress_ignores_optional_evaluators_like_the_status_does(client):
+    h = _signup(client)["headers"]
+    required, optional = (ev["uuid"] for ev in _two_llm_evaluators(client, h))
+    task_uuid = _llm_task(client, h, {"uuid": required})
+    client.put(
+        f"/annotation-tasks/{task_uuid}/evaluators",
+        json={"evaluator_ids": [required, optional], "optional_evaluator_ids": [optional]},
+        headers=h,
+    )
+    items = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload(n)} for n in ("i1", "i2")]},
+        headers=h,
+    ).json()["item_ids"]
+    job = _job_on(client, h, task_uuid, items)
+    assert _status_and_progress(client, h, task_uuid, job) == ("pending", 0, 2)
+
+    _save(client, job, items[0], [{"evaluator_id": optional, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("in_progress", 0, 2)
+    for done, item_id in enumerate(items, start=1):
+        _save(client, job, item_id, [{"evaluator_id": required, "value": {"value": True}}])
+        status = "completed" if done == 2 else "in_progress"
+        assert _status_and_progress(client, h, task_uuid, job) == (status, done, 2)
+
+
+def test_progress_asks_each_item_only_for_the_evaluators_that_fit_it(client):
+    h = _signup(client)["headers"]
+    llm_ev = _llm_evaluator(client, h)
+    task_uuid = _llm_task(client, h, llm_ev)
+    reply, tool_call = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("r")}, {"payload": _tool_call_payload("tc")}]},
+        headers=h,
+    ).json()["item_ids"]
+    tool_ev = _tool_call_links(client, h, task_uuid)[0]["uuid"]
+    job = _job_on(client, h, task_uuid, [reply, tool_call])
+
+    _save(client, job, reply, [{"evaluator_id": tool_ev, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("in_progress", 0, 2)
+    _save(client, job, reply, [{"evaluator_id": llm_ev["uuid"], "value": {"value": True}}])
+    _save(client, job, tool_call, [{"evaluator_id": tool_ev, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 2, 2)
+
+
+def test_progress_with_only_optional_evaluators_counts_items_with_any_entry(client):
+    h = _signup(client)["headers"]
+    ev = _llm_evaluator(client, h)
+    task_uuid = _llm_task(client, h, ev)
+    client.put(
+        f"/annotation-tasks/{task_uuid}/evaluators",
+        json={"evaluator_ids": [ev["uuid"]], "optional_evaluator_ids": [ev["uuid"]]},
+        headers=h,
+    )
+    items = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("i1")}]},
+        headers=h,
+    ).json()["item_ids"]
+    job = _job_on(client, h, task_uuid, items)
+    assert _status_and_progress(client, h, task_uuid, job) == ("pending", 0, 1)
+    _save(client, job, items[0], [{"evaluator_id": None, "value": {"comment": "fine"}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 1, 1)
+
+
+def test_progress_counts_answers_left_on_the_shared_default_evaluator(client):
+    """Old jobs were moved to the workspace's copy of a default evaluator while
+    their answers stayed on the shared default."""
+    h = _signup(client)["headers"]
+    from db import get_db_connection
+
+    slug = "default-llm-next-reply"
+    listed = client.get("/evaluators", headers=h).json()["items"]
+    copy = next(e for e in listed if e["source_default_slug"] == slug)
+    task_uuid = _llm_task(client, h, copy)
+    item_id = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("i1")}]},
+        headers=h,
+    ).json()["item_ids"][0]
+    job = _job_on(client, h, task_uuid, [item_id])
+    _save(client, job, item_id, [{"evaluator_id": copy["uuid"], "value": {"value": True}}])
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE annotations SET evaluator_id = (SELECT uuid FROM evaluators WHERE slug = ?) "
+            "WHERE job_id = ?",
+            (slug, job["uuid"]),
+        )
+        conn.commit()
+    comment = {"evaluator_id": None, "value": {"comment": "still done"}}
+    assert _save(client, job, item_id, [comment]).json()["status"] == "completed"
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 1, 1)
+
+    # Answering again on the workspace's copy, then removing it, reopens the item.
+    for value, expected in (({"value": False}, ("completed", 1, 1)), (None, ("in_progress", 0, 1))):
+        _save(client, job, item_id, [{"evaluator_id": copy["uuid"], "value": value}])
+        assert _status_and_progress(client, h, task_uuid, job) == expected
+
+
 def test_cannot_rate_withdraws_an_overall_answer_from_an_earlier_job(client):
     h, _, task_uuid, item_id, (job_a, job_b) = _one_item_job_pair(client)
     later = client.post(
