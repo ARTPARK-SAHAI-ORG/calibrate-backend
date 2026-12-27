@@ -13,6 +13,7 @@ import trace_scoring
 from utils import (
     TOOL_CALL_EVALUATOR_TYPE,
     env_int,
+    evaluators_fitting_row,
     is_tool_call_row,
     item_has_reply,
     trace_scoring_enabled,
@@ -1947,6 +1948,8 @@ def init_db():
             "ON evaluator_runs(job_id, deleted_at)",
             "CREATE INDEX IF NOT EXISTS idx_evaluator_runs_item "
             "ON evaluator_runs(item_id, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_annotations_item "
+            "ON annotations(item_id, deleted_at)",
             "CREATE INDEX IF NOT EXISTS idx_dataset_items_dataset "
             "ON dataset_items(dataset_id, deleted_at)",
             # Queue poller: WHERE status = ? [AND type IN (...)] ORDER BY created_at.
@@ -10310,13 +10313,96 @@ def get_jobs_for_task(task_id: str) -> List[Dict[str, Any]]:
         return [_parse_annotation_job_row(r) for r in cursor.fetchall()]
 
 
+def get_finished_items_by_job(job_uuids: List[str]) -> Dict[str, Dict[str, bool]]:
+    """`{job_uuid: {item_uuid: finished}}` over every item of each job.
+
+    The one rule for when an item is finished, behind both a labelling job's
+    status and its progress count. The annotator marked it as one they cannot
+    rate, or they saved at least one entry on it (a comment counts) and answered
+    every required evaluator that fits it (`evaluators_fitting_row`). Items and
+    evaluators are the job's own snapshot, so later changes to the task do not
+    move it."""
+    jobs = (json.dumps(job_uuids),)
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        required: Dict[str, List[Dict[str, Any]]] = {}
+        for r in cursor.execute(
+            """
+            SELECT je.job_id, e.uuid, e.evaluator_type, e.source_default_slug
+              FROM annotation_job_evaluators je
+              JOIN evaluators e ON e.uuid = je.evaluator_id
+             WHERE je.job_id IN (SELECT value FROM json_each(?)) AND je.is_optional = 0
+            """,
+            jobs,
+        ):
+            required.setdefault(r["job_id"], []).append(dict(r))
+
+        # `_backfill_repoint_default_job_snapshots` moved old jobs from the shared
+        # default evaluators to the workspace's copies but left their answers on
+        # the defaults, so an answer is also kept under its default's slug. It counts
+        # only while the copy has no row: a removed answer on the copy wins, which is
+        # why removed rows are read too.
+        saved: Dict[Tuple[str, str], Dict[Optional[str], bool]] = {}
+        cannot_rate: Set[Tuple[str, str]] = set()
+        for r in cursor.execute(
+            """
+            SELECT a.job_id, a.item_id, a.evaluator_id, e.slug,
+                   a.deleted_at IS NULL AS is_live,
+                   a.evaluator_id IS NULL AND json_extract(a.value, '$.cannot_rate') = 1
+                       AS cannot_rate
+              FROM annotations a
+              LEFT JOIN evaluators e ON e.uuid = a.evaluator_id
+             WHERE a.job_id IN (SELECT value FROM json_each(?))
+            """,
+            jobs,
+        ):
+            slot = (r["job_id"], r["item_id"])
+            entries = saved.setdefault(slot, {})
+            entries[r["evaluator_id"]] = bool(r["is_live"])
+            if r["slug"]:
+                entries[r["slug"]] = bool(r["is_live"])
+            if r["cannot_rate"] and r["is_live"]:
+                cannot_rate.add(slot)
+
+        finished: Dict[str, Dict[str, bool]] = {job_uuid: {} for job_uuid in job_uuids}
+        for r in cursor.execute(
+            "SELECT job_id, item_id AS uuid, payload FROM annotation_job_items "
+            "WHERE job_id IN (SELECT value FROM json_each(?))",
+            jobs,
+        ):
+            slot = (r["job_id"], r["uuid"])
+            entries = saved.get(slot, {})
+            item = _parse_annotation_item_row(r)
+            finished[r["job_id"]][r["uuid"]] = slot in cannot_rate or (
+                any(entries.values())
+                and all(
+                    entries.get(
+                        ev["uuid"],
+                        entries.get(ev["source_default_slug"] or ev["uuid"], False),
+                    )
+                    for ev in evaluators_fitting_row(
+                        required.get(r["job_id"], []),
+                        item["is_tool_call"],
+                        item["has_reply"],
+                    )
+                )
+            )
+        return finished
+
+
+def _with_item_progress(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    finished = get_finished_items_by_job([j["uuid"] for j in jobs])
+    for j in jobs:
+        items = finished[j["uuid"]]
+        j["item_count"] = len(items)
+        j["completed_item_count"] = sum(items.values())
+    return jobs
+
+
 def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
     """Jobs for a task with annotator info + item progress counts.
 
-    Progress is reported as `completed_item_count / item_count`, where an item
-    is "completed" when every evaluator linked to the task has a non-null
-    annotation on it for this job. Row-level overall annotations
-    (`evaluator_id IS NULL`) are not required.
+    See `get_finished_items_by_job` for which items count as completed.
     """
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -10330,24 +10416,7 @@ def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
                 j.public_token  AS public_token,
                 j.status        AS status,
                 j.created_at    AS created_at,
-                j.completed_at  AS completed_at,
-                (SELECT COUNT(*) FROM annotation_job_items ji WHERE ji.job_id = j.uuid) AS item_count,
-                (SELECT COUNT(*) FROM (
-                    SELECT a.item_id
-                      FROM annotations a
-                     WHERE a.job_id = j.uuid
-                       AND a.evaluator_id IS NOT NULL
-                       AND a.deleted_at IS NULL
-                     GROUP BY a.item_id
-                    HAVING COUNT(DISTINCT a.evaluator_id) >= (
-                        -- Denominator is the JOB's snapshotted evaluator set,
-                        -- not the task's live linked set — so post-creation
-                        -- link/unlink can't shift `completed_item_count` away
-                        -- from the auto-complete contract.
-                        SELECT COUNT(*) FROM annotation_job_evaluators je
-                         WHERE je.job_id = j.uuid
-                    )
-                )) AS completed_item_count
+                j.completed_at  AS completed_at
               FROM annotation_jobs j
               JOIN annotators an ON an.uuid = j.annotator_id
              WHERE j.task_id = ? AND j.deleted_at IS NULL
@@ -10355,7 +10424,8 @@ def get_jobs_for_task_detailed(task_id: str) -> List[Dict[str, Any]]:
             """,
             (task_id,),
         )
-        return [dict(r) for r in cursor.fetchall()]
+        jobs = [dict(r) for r in cursor.fetchall()]
+    return _with_item_progress(jobs)
 
 
 def get_annotation_job_by_token(token: str) -> Optional[Dict[str, Any]]:
@@ -10407,6 +10477,28 @@ def get_annotation_job_by_view_token(
         )
         row = cursor.fetchone()
         return _parse_annotation_job_row(row) if row else None
+
+
+# True for a stored judgement that still counts (`a` annotations, `j` its job).
+# An annotator who marks an item as one they cannot rate withdraws their
+# judgements on it: every one in the same job, and in their other jobs every one
+# saved before the mark. The rows stay stored so removing the mark brings them
+# back, which is why each reader of judgements has to apply this.
+# A row-level entry holding only a comment or a mark is not a judgement.
+_JUDGEMENT_COUNTS = """((
+    a.evaluator_id IS NULL AND json_extract(a.value, '$.value') IS NULL
+) OR NOT EXISTS (
+    SELECT 1
+      FROM annotations m
+      JOIN annotation_jobs mj ON mj.uuid = m.job_id
+     WHERE m.item_id = a.item_id
+       AND m.evaluator_id IS NULL
+       AND m.deleted_at IS NULL
+       AND json_extract(m.value, '$.cannot_rate') = 1
+       AND mj.annotator_id = j.annotator_id
+       AND mj.deleted_at IS NULL
+       AND (m.job_id = a.job_id OR m.updated_at >= a.updated_at)
+))"""
 
 
 def get_annotations_for_job(job_id: str) -> List[Dict[str, Any]]:
@@ -10465,8 +10557,7 @@ def get_job_counts_for_org_annotators(org_uuid: str) -> Dict[str, int]:
 def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
     """Jobs for an annotator with task name + item progress counts.
 
-    See `get_jobs_for_task_detailed` for the `completed_item_count` /
-    `item_count` semantics.
+    See `get_finished_items_by_job` for which items count as completed.
     """
     with get_db_connection() as conn:
         cursor = conn.cursor()
@@ -10479,24 +10570,7 @@ def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
                 j.public_token  AS public_token,
                 j.status        AS status,
                 j.created_at    AS created_at,
-                j.completed_at  AS completed_at,
-                (SELECT COUNT(*) FROM annotation_job_items ji WHERE ji.job_id = j.uuid) AS item_count,
-                (SELECT COUNT(*) FROM (
-                    SELECT a.item_id
-                      FROM annotations a
-                     WHERE a.job_id = j.uuid
-                       AND a.evaluator_id IS NOT NULL
-                       AND a.deleted_at IS NULL
-                     GROUP BY a.item_id
-                    HAVING COUNT(DISTINCT a.evaluator_id) >= (
-                        -- Denominator is the JOB's snapshotted evaluator set,
-                        -- not the task's live linked set — so post-creation
-                        -- link/unlink can't shift `completed_item_count` away
-                        -- from the auto-complete contract.
-                        SELECT COUNT(*) FROM annotation_job_evaluators je
-                         WHERE je.job_id = j.uuid
-                    )
-                )) AS completed_item_count
+                j.completed_at  AS completed_at
               FROM annotation_jobs j
               JOIN annotation_tasks t ON t.uuid = j.task_id
              WHERE j.annotator_id = ?
@@ -10506,7 +10580,8 @@ def get_jobs_for_annotator_detailed(annotator_id: str) -> List[Dict[str, Any]]:
             """,
             (annotator_id,),
         )
-        return [dict(r) for r in cursor.fetchall()]
+        jobs = [dict(r) for r in cursor.fetchall()]
+    return _with_item_progress(jobs)
 
 
 # ============ Evaluator runs (annotation feature) ============
@@ -10713,7 +10788,7 @@ def get_annotations_for_annotator_overlap_slots(
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT a.*, j.annotator_id AS annotator_id, j.task_id AS task_id
               FROM annotations a
               JOIN annotation_jobs j ON j.uuid = a.job_id
@@ -10725,6 +10800,7 @@ def get_annotations_for_annotator_overlap_slots(
                AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL)
                AND a.deleted_at IS NULL
                AND ai.deleted_at IS NULL
+               AND {_JUDGEMENT_COUNTS}
                AND (a.item_id, COALESCE(a.evaluator_id, '')) IN (
                    SELECT a2.item_id, COALESCE(a2.evaluator_id, '')
                      FROM annotations a2
@@ -10952,13 +11028,14 @@ def get_annotations_for_item(item_id: str) -> List[Dict[str, Any]]:
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """
+            f"""
             SELECT a.*, j.annotator_id AS annotator_id, j.task_id AS task_id
               FROM annotations a
               JOIN annotation_jobs j ON j.uuid = a.job_id
              WHERE a.item_id = ?
                AND a.deleted_at IS NULL
                AND j.deleted_at IS NULL
+               AND {_JUDGEMENT_COUNTS}
                AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL)
              ORDER BY a.created_at ASC
             """,
@@ -10996,6 +11073,7 @@ def get_annotations_for_slots(
         " WHERE j.task_id = ? "
         "   AND a.deleted_at IS NULL "
         "   AND j.deleted_at IS NULL "
+        f"  AND {_JUDGEMENT_COUNTS} "
         "   AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL) "
         f"  AND a.item_id IN ({item_placeholders}) "
         f"  AND a.evaluator_id IN ({evaluator_placeholders}) "
@@ -11036,6 +11114,7 @@ def get_annotations_for_task(
         " WHERE j.task_id = ? "
         "   AND a.deleted_at IS NULL "
         "   AND j.deleted_at IS NULL "
+        f"  AND {_JUDGEMENT_COUNTS} "
         "   AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL) "
     )
     if not include_deleted_items:
@@ -11070,6 +11149,7 @@ def get_annotations_for_org(
         " WHERE t.org_uuid = ? "
         "   AND t.deleted_at IS NULL "
         "   AND j.deleted_at IS NULL "
+        f"  AND {_JUDGEMENT_COUNTS} "
         "   AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL) "
         "   AND a.deleted_at IS NULL "
         "   AND ai.deleted_at IS NULL "
@@ -11110,6 +11190,7 @@ def get_annotations_for_tasks(task_ids: List[str]) -> List[Dict[str, Any]]:
                AND j.deleted_at IS NULL
                AND j.annotator_id NOT IN (SELECT uuid FROM annotators WHERE deleted_at IS NOT NULL)
                AND ai.deleted_at IS NULL
+               AND {_JUDGEMENT_COUNTS}
              ORDER BY a.updated_at ASC
             """,
             tuple(task_ids),

@@ -5256,3 +5256,275 @@ def test_bulk_delete_annotation_tasks(client):
     again = client.post("/annotation-tasks/bulk-delete", json={"task_uuids": [a]}, headers=h)
     assert again.json() == {"deleted_count": 0}
     assert client.post("/annotation-tasks/bulk-delete", json={"task_uuids": []}, headers=h).status_code == 422
+
+
+def _cannot_rate(reason="The audio is silent", **extra):
+    return {
+        "evaluator_id": None,
+        "value": {"cannot_rate": True, "cannot_rate_reason": reason, **extra},
+    }
+
+
+def _save(client, job, item_id, entries):
+    return client.post(
+        f"/public/annotation-jobs/{job['public_token']}/annotations",
+        json={"item_id": item_id, "annotations": entries},
+    )
+
+
+def test_cannot_rate_needs_a_reason_on_the_row_level_entry(client):
+    _, ev_id, _, item_id, (job, _) = _one_item_job_pair(client)
+    on_evaluator = {**_cannot_rate(), "evaluator_id": ev_id}
+    no_reason = {"evaluator_id": None, "value": {"cannot_rate": True}}
+    with_answer = _cannot_rate(value=True)
+    for entry in (on_evaluator, no_reason, with_answer, _cannot_rate("  ")):
+        assert _save(client, job, item_id, [entry]).status_code == 422
+    assert client.get(f"/public/annotation-jobs/{job['public_token']}").json()["annotations"] == []
+
+
+def test_cannot_rate_finishes_the_item_and_withdraws_its_answers(client):
+    h, ev_id, task_uuid, item_id, (job_a, job_b) = _one_item_job_pair(client)
+    answer = {"evaluator_id": ev_id, "value": {"value": True}}
+    for job in (job_a, job_b):
+        assert _save(client, job, item_id, [answer]).json()["status"] == "completed"
+
+    def human_agreement():
+        body = client.get(f"/annotation-tasks/{task_uuid}/agreement", headers=h).json()
+        ev = body["evaluators"][0]
+        return body["human_human"]["pair_count"], ev["human_result"]["count"]
+
+    assert human_agreement() == (1, 2)
+
+    marked = _save(client, job_a, item_id, [_cannot_rate(comment="see the log")])
+    assert marked.json()["status"] == "completed"
+    assert human_agreement() == (0, 1)
+    account = client.get("/annotation-agreement", headers=h)
+    assert account.status_code == 200
+    person = client.get(f"/annotators/{job_a['annotator_id']}", headers=h).json()
+    assert person["stats"]["pair_count"] == 0
+    assert person["jobs"][0]["completed_item_count"] == 1
+    listed = client.get(
+        f"/annotation-tasks/{task_uuid}/items/{item_id}/annotations", headers=h
+    ).json()
+    assert {(a["annotator_id"], a["evaluator_id"]) for a in listed} == {
+        (job_a["annotator_id"], None),
+        (job_b["annotator_id"], ev_id),
+    }
+
+    summary = _summary(client, h, task_uuid)
+    assert summary["cannot_rate_items"] == {
+        item_id: {job_a["annotator_id"]: "The audio is silent"}
+    }
+    assert summary["item_comments"] == {item_id: {job_a["annotator_id"]: "see the log"}}
+    assert summary["rows"][0]["annotations"][job_a["annotator_id"]] is None
+    assert {a["uuid"] for a in summary["annotators"]} == {
+        job_a["annotator_id"],
+        job_b["annotator_id"],
+    }
+    assert _summary(client, h, task_uuid, compact=True)["cannot_rate_items"] is None
+
+    # The answers were kept, so taking the mark off brings them back.
+    unmarked = _save(client, job_a, item_id, [{"evaluator_id": None, "value": None}])
+    assert unmarked.json()["status"] == "completed"
+    assert human_agreement() == (1, 2)
+    assert _summary(client, h, task_uuid)["cannot_rate_items"] == {}
+
+
+def test_cannot_rate_alone_completes_a_job_and_removing_it_reopens(client):
+    h, _, task_uuid, item_id, (job, _) = _one_item_job_pair(client)
+
+    def progress():
+        jobs = client.get(f"/annotation-tasks/{task_uuid}", headers=h).json()["jobs"]
+        found = next(j for j in jobs if j["uuid"] == job["uuid"])
+        return found["status"], found["completed_item_count"]
+
+    assert _save(client, job, item_id, [_cannot_rate()]).json()["status"] == "completed"
+    assert progress() == ("completed", 1)
+    _save(client, job, item_id, [{"evaluator_id": None, "value": None}])
+    assert progress() == ("in_progress", 0)
+
+
+def _status_and_progress(client, h, task_uuid, job):
+    """The job's status and finished-item count, the same on the task and the annotator page."""
+    pages = [f"/annotation-tasks/{task_uuid}", f"/annotators/{job['annotator_id']}"]
+    seen = []
+    for page in pages:
+        jobs = client.get(page, headers=h).json()["jobs"]
+        found = next(j for j in jobs if j["uuid"] == job["uuid"])
+        seen.append((found["status"], found["completed_item_count"], found["item_count"]))
+    assert seen[0] == seen[1]
+    return seen[0]
+
+
+def _job_on(client, h, task_uuid, item_ids):
+    annotator = client.post(
+        "/annotators", json={"name": f"a-{uuid.uuid4().hex[:6]}"}, headers=h
+    ).json()["uuid"]
+    return client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [annotator], "item_ids": item_ids},
+        headers=h,
+    ).json()["jobs"][0]
+
+
+def test_progress_ignores_optional_evaluators_like_the_status_does(client):
+    h = _signup(client)["headers"]
+    required, optional = (ev["uuid"] for ev in _two_llm_evaluators(client, h))
+    task_uuid = _llm_task(client, h, {"uuid": required})
+    client.put(
+        f"/annotation-tasks/{task_uuid}/evaluators",
+        json={"evaluator_ids": [required, optional], "optional_evaluator_ids": [optional]},
+        headers=h,
+    )
+    items = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload(n)} for n in ("i1", "i2")]},
+        headers=h,
+    ).json()["item_ids"]
+    job = _job_on(client, h, task_uuid, items)
+    assert _status_and_progress(client, h, task_uuid, job) == ("pending", 0, 2)
+
+    _save(client, job, items[0], [{"evaluator_id": optional, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("in_progress", 0, 2)
+    for done, item_id in enumerate(items, start=1):
+        _save(client, job, item_id, [{"evaluator_id": required, "value": {"value": True}}])
+        status = "completed" if done == 2 else "in_progress"
+        assert _status_and_progress(client, h, task_uuid, job) == (status, done, 2)
+
+
+def test_progress_asks_each_item_only_for_the_evaluators_that_fit_it(client):
+    h = _signup(client)["headers"]
+    llm_ev = _llm_evaluator(client, h)
+    task_uuid = _llm_task(client, h, llm_ev)
+    reply, tool_call = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("r")}, {"payload": _tool_call_payload("tc")}]},
+        headers=h,
+    ).json()["item_ids"]
+    tool_ev = _tool_call_links(client, h, task_uuid)[0]["uuid"]
+    job = _job_on(client, h, task_uuid, [reply, tool_call])
+
+    _save(client, job, reply, [{"evaluator_id": tool_ev, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("in_progress", 0, 2)
+    _save(client, job, reply, [{"evaluator_id": llm_ev["uuid"], "value": {"value": True}}])
+    _save(client, job, tool_call, [{"evaluator_id": tool_ev, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 2, 2)
+
+
+@pytest.mark.parametrize("tool_first", [True, False])
+def test_progress_asks_a_reply_with_tool_calls_for_both_kinds(client, tool_first):
+    h = _signup(client)["headers"]
+    llm_ev = _llm_evaluator(client, h)["uuid"]
+    task_uuid = _llm_task(client, h, {"uuid": llm_ev})
+    payload = {**_tool_call_payload("both"), "agent_response": "Booked."}
+    [item_id] = client.post(
+        f"/annotation-tasks/{task_uuid}/items", json={"items": [{"payload": payload}]}, headers=h
+    ).json()["item_ids"]
+    tool_ev = _tool_call_links(client, h, task_uuid)[0]["uuid"]
+    job = _job_on(client, h, task_uuid, [item_id])
+
+    first, second = (tool_ev, llm_ev) if tool_first else (llm_ev, tool_ev)
+    _save(client, job, item_id, [{"evaluator_id": first, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("in_progress", 0, 1)
+    _save(client, job, item_id, [{"evaluator_id": second, "value": {"value": True}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 1, 1)
+
+
+def test_progress_with_only_optional_evaluators_counts_items_with_any_entry(client):
+    h = _signup(client)["headers"]
+    ev = _llm_evaluator(client, h)
+    task_uuid = _llm_task(client, h, ev)
+    client.put(
+        f"/annotation-tasks/{task_uuid}/evaluators",
+        json={"evaluator_ids": [ev["uuid"]], "optional_evaluator_ids": [ev["uuid"]]},
+        headers=h,
+    )
+    items = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("i1")}]},
+        headers=h,
+    ).json()["item_ids"]
+    job = _job_on(client, h, task_uuid, items)
+    assert _status_and_progress(client, h, task_uuid, job) == ("pending", 0, 1)
+    _save(client, job, items[0], [{"evaluator_id": None, "value": {"comment": "fine"}}])
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 1, 1)
+
+
+def test_progress_counts_answers_left_on_the_shared_default_evaluator(client):
+    """Old jobs were moved to the workspace's copy of a default evaluator while
+    their answers stayed on the shared default."""
+    h = _signup(client)["headers"]
+    from db import get_db_connection
+
+    slug = "default-llm-next-reply"
+    listed = client.get("/evaluators", headers=h).json()["items"]
+    copy = next(e for e in listed if e["source_default_slug"] == slug)
+    task_uuid = _llm_task(client, h, copy)
+    item_id = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("i1")}]},
+        headers=h,
+    ).json()["item_ids"][0]
+    job = _job_on(client, h, task_uuid, [item_id])
+    _save(client, job, item_id, [{"evaluator_id": copy["uuid"], "value": {"value": True}}])
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE annotations SET evaluator_id = (SELECT uuid FROM evaluators WHERE slug = ?) "
+            "WHERE job_id = ?",
+            (slug, job["uuid"]),
+        )
+        conn.commit()
+    comment = {"evaluator_id": None, "value": {"comment": "still done"}}
+    assert _save(client, job, item_id, [comment]).json()["status"] == "completed"
+    assert _status_and_progress(client, h, task_uuid, job) == ("completed", 1, 1)
+
+    # Answering again on the workspace's copy, then removing it, reopens the item.
+    for value, expected in (({"value": False}, ("completed", 1, 1)), (None, ("in_progress", 0, 1))):
+        _save(client, job, item_id, [{"evaluator_id": copy["uuid"], "value": value}])
+        assert _status_and_progress(client, h, task_uuid, job) == expected
+
+
+def test_cannot_rate_withdraws_an_overall_answer_from_an_earlier_job(client):
+    h, _, task_uuid, item_id, (job_a, job_b) = _one_item_job_pair(client)
+    later = client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [job_a["annotator_id"]], "item_ids": [item_id]},
+        headers=h,
+    ).json()["jobs"][0]
+    overall = {"evaluator_id": None, "value": {"value": True}}
+    for job in (job_a, job_b):
+        assert _save(client, job, item_id, [overall]).status_code == 200
+
+    def pairs():
+        body = client.get(f"/annotation-tasks/{task_uuid}/agreement", headers=h).json()
+        return body["human_human"]["pair_count"]
+
+    assert pairs() == 1
+    assert _save(client, later, item_id, [_cannot_rate()]).status_code == 200
+    assert pairs() == 0
+
+
+def test_whichever_came_last_counts_across_jobs_of_one_annotator(client):
+    h, ev_id, task_uuid, item_id, (first, _) = _one_item_job_pair(client)
+    second = client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [first["annotator_id"]], "item_ids": [item_id]},
+        headers=h,
+    ).json()["jobs"][0]
+    answer = {"evaluator_id": ev_id, "value": {"value": True}}
+    _save(client, first, item_id, [answer])
+    _save(client, second, item_id, [_cannot_rate()])
+
+    def set_time(job, when):
+        _run_sql("UPDATE annotations SET updated_at = ? WHERE job_id = ?", when, job["uuid"])
+
+    def outcome():
+        body = _summary(client, h, task_uuid)
+        cell = body["rows"][0]["annotations"][first["annotator_id"]]
+        return bool(body["cannot_rate_items"]), cell and cell["value"]
+
+    set_time(first, "2026-01-01 00:00:00")
+    set_time(second, "2026-01-02 00:00:00")
+    assert outcome() == (True, None)
+    set_time(first, "2026-01-03 00:00:00")
+    assert outcome() == (False, True)

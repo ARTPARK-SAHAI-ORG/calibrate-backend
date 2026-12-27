@@ -383,23 +383,6 @@ def test_build_llm_dataset_skips_tool_call_rows_without_a_tool_call_evaluator():
 # ---------------------------------------------------------------------------
 
 TC_ROW = {"uuid": "tc", "payload": {"tool_calls": [{"tool": "t", "arguments": {}}]}}
-TEXT_ROW = {"uuid": "resp", "payload": {"agent_response": "hi"}}
-
-
-EV_TEXT = {"uuid": "ev-1", "evaluator_type": "llm"}
-EV_TC = {"uuid": "ev-tc", "evaluator_type": "tool-call"}
-
-
-def test_required_evaluator_ids_for_item_tool_call_row():
-    assert runner.required_evaluator_ids_for_item(TC_ROW, [EV_TEXT, EV_TC]) == {"ev-tc"}
-    # No required tool-call evaluator on the job → nothing is required on the row.
-    assert runner.required_evaluator_ids_for_item(TC_ROW, [EV_TEXT]) == set()
-
-
-def test_required_evaluator_ids_for_item_normal_row():
-    assert runner.required_evaluator_ids_for_item(TEXT_ROW, [EV_TEXT, EV_TC]) == {"ev-1"}
-    # Job carries only the tool-call evaluator → nothing is required here.
-    assert runner.required_evaluator_ids_for_item(TEXT_ROW, [EV_TC]) == set()
 
 
 def test_tool_call_row_missing_context_error_asks_only_for_context():

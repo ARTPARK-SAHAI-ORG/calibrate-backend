@@ -636,6 +636,14 @@ def judge_and_annotators_agreement_on_item(
     return (math.fsum(agreements), len(agreements))
 
 
+def cannot_rate_reason(annotation: Dict[str, Any]) -> Optional[str]:
+    """Why the annotator could not rate the item, when this row is that mark."""
+    value = annotation.get("value")
+    if annotation.get("evaluator_id") is not None or not isinstance(value, dict):
+        return None
+    return value.get("cannot_rate_reason") or "" if value.get("cannot_rate") is True else None
+
+
 def has_answers_to_compare(
     annotations: Iterable[Dict[str, Any]],
     evaluator_runs: Iterable[Dict[str, Any]],

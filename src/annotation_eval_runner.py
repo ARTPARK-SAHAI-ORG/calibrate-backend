@@ -22,7 +22,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 from db import (
@@ -118,21 +118,6 @@ ANNOTATION_EVAL_JOB_TYPE = "annotation-eval"
 # `llm-general` (non-conversational input -> output) uses the dedicated
 # `calibrate general` command — see `_build_llm_general_dataset`.
 SUPPORTED_EVAL_TASK_TYPES = ("stt", "llm", "llm-general", "conversation", "tts")
-
-
-def required_evaluator_ids_for_item(
-    item: Dict[str, Any], required_evaluators: List[Dict[str, Any]]
-) -> Set[str]:
-    """Which of the job's required evaluators must carry an answer on this row
-    before a labelling job counts as finished: the ones `evaluators_fitting_row`
-    pairs with it, which is what the labelling form draws."""
-    return {
-        ev["uuid"]
-        for ev in evaluators_fitting_row(
-            required_evaluators, is_tool_call_row(item), item_has_reply(item)
-        )
-    }
-
 
 logger = logging.getLogger(__name__)
 
