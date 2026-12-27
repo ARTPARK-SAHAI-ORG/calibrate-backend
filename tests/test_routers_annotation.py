@@ -5437,6 +5437,11 @@ def test_progress_counts_answers_left_on_the_shared_default_evaluator(client):
     assert _save(client, job, item_id, [comment]).json()["status"] == "completed"
     assert _status_and_progress(client, h, task_uuid, job) == ("completed", 1, 1)
 
+    # Answering again on the workspace's copy, then removing it, reopens the item.
+    for value, expected in (({"value": False}, ("completed", 1, 1)), (None, ("in_progress", 0, 1))):
+        _save(client, job, item_id, [{"evaluator_id": copy["uuid"], "value": value}])
+        assert _status_and_progress(client, h, task_uuid, job) == expected
+
 
 def test_cannot_rate_withdraws_an_overall_answer_from_an_earlier_job(client):
     h, _, task_uuid, item_id, (job_a, job_b) = _one_item_job_pair(client)

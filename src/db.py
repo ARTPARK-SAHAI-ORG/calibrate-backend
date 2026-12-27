@@ -10349,23 +10349,29 @@ def get_finished_items_by_job(job_uuids: List[str]) -> Dict[str, Dict[str, bool]
 
         # `_backfill_repoint_default_job_snapshots` moved old jobs from the shared
         # default evaluators to the workspace's copies but left their answers on
-        # the defaults, so an answer also counts under its default's slug.
-        answered: Dict[Tuple[str, str], Set[Optional[str]]] = {}
+        # the defaults, so an answer is also kept under its default's slug. It counts
+        # only while the copy has no row: a removed answer on the copy wins, which is
+        # why removed rows are read too.
+        saved: Dict[Tuple[str, str], Dict[Optional[str], bool]] = {}
         cannot_rate: Set[Tuple[str, str]] = set()
         for r in cursor.execute(
             """
             SELECT a.job_id, a.item_id, a.evaluator_id, e.slug,
+                   a.deleted_at IS NULL AS is_live,
                    a.evaluator_id IS NULL AND json_extract(a.value, '$.cannot_rate') = 1
                        AS cannot_rate
               FROM annotations a
               LEFT JOIN evaluators e ON e.uuid = a.evaluator_id
-             WHERE a.job_id IN (SELECT value FROM json_each(?)) AND a.deleted_at IS NULL
+             WHERE a.job_id IN (SELECT value FROM json_each(?))
             """,
             jobs,
         ):
             slot = (r["job_id"], r["item_id"])
-            answered.setdefault(slot, set()).update((r["evaluator_id"], r["slug"]))
-            if r["cannot_rate"]:
+            entries = saved.setdefault(slot, {})
+            entries[r["evaluator_id"]] = bool(r["is_live"])
+            if r["slug"]:
+                entries[r["slug"]] = bool(r["is_live"])
+            if r["cannot_rate"] and r["is_live"]:
                 cannot_rate.add(slot)
 
         finished: Dict[str, Dict[str, bool]] = {job_uuid: {} for job_uuid in job_uuids}
@@ -10375,11 +10381,14 @@ def get_finished_items_by_job(job_uuids: List[str]) -> Dict[str, Dict[str, bool]
             jobs,
         ):
             slot = (r["job_id"], r["uuid"])
+            entries = saved.get(slot, {})
             finished[r["job_id"]][r["uuid"]] = slot in cannot_rate or (
-                slot in answered
+                any(entries.values())
                 and all(
-                    ev["uuid"] in answered[slot]
-                    or (ev["source_default_slug"] or ev["uuid"]) in answered[slot]
+                    entries.get(
+                        ev["uuid"],
+                        entries.get(ev["source_default_slug"] or ev["uuid"], False),
+                    )
                     for ev in evaluators_fitting_row(
                         required.get(r["job_id"], []),
                         _parse_annotation_item_row(r)["is_tool_call"],
