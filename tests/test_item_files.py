@@ -109,7 +109,7 @@ def test_upload_stores_the_file_and_returns_what_a_message_takes(client, account
     response, store = _upload(client, account, task, name)
     assert response.status_code == 201
     body = response.json()
-    assert set(body) == {"type", "path"} and body["type"] == kind
+    assert set(body) == {"type", "path", "url"} and body["type"] == kind
     assert body["path"].startswith("annotation-files/")
     assert store.call_args.args[3] == body["path"]
 
@@ -147,7 +147,8 @@ def _payload(file, name="item-1"):
 
 def test_a_file_is_stored_by_path_and_read_with_a_fresh_address(client, account):
     task, evaluator = _task(client, account)
-    file = _upload(client, account, task)[0].json()
+    # What a message stores: the upload's `url` is for showing it before saving.
+    file = {k: v for k, v in _upload(client, account, task)[0].json().items() if k != "url"}
     sent = _payload({**file, "url": "https://old.example/x"})
     created = client.post(
         f"/annotation-tasks/{task}/items", json={"items": [{"payload": sent}]}, headers=account

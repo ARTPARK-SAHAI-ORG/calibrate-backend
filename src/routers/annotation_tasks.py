@@ -100,7 +100,9 @@ from utils import (
     InitialTaskStatus,
     can_start_job,
     compute_share_token_toggle,
+    ANNOTATION_AUDIO_URL_EXPIRY_SECONDS,
     claim_item_files,
+    generate_presigned_download_url,
     messages_with_file,
     get_s3_client,
     get_s3_output_config,
@@ -1356,7 +1358,15 @@ def upload_item_file(
     if len(data) > MAX_ITEM_FILE_BYTES:
         raise HTTPException(status_code=413, detail="The file must be at most 25 MB")
 
-    return ItemFile(type=kind, path=_store_item_file(data, extension, ctx.org_uuid))
+    path = _store_item_file(data, extension, ctx.org_uuid)
+    # The address lets the page show the file before the item is saved.
+    return ItemFile(
+        type=kind,
+        path=path,
+        url=generate_presigned_download_url(
+            path, expiration=ANNOTATION_AUDIO_URL_EXPIRY_SECONDS
+        ),
+    )
 
 
 @router.get("/{task_uuid}/items", summary="List task items")
