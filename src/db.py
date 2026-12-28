@@ -1402,6 +1402,18 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+        # A user's own preferences as a JSON object, see USER_PREFERENCES_DEFAULTS.
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN preferences TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            cursor.execute(
+                "ALTER TABLE annotation_jobs ADD COLUMN welcome_seen_at TIMESTAMP DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
+
         # Add is_public and share_token columns for public sharing feature
         for table in ("jobs", "agent_test_jobs", "simulation_jobs"):
             try:
@@ -4126,6 +4138,53 @@ def get_user(user_uuid: str) -> Optional[Dict[str, Any]]:
         if row:
             return dict(row)
         return None
+
+
+USER_PREFERENCES_DEFAULTS: Dict[str, Any] = {
+    "theme": None,
+    "seen_tours": {},
+    "skip_welcome_defaults_question": {},
+}
+
+
+def _read_user_preferences(conn, user_uuid: str) -> Dict[str, Any]:
+    row = conn.execute(
+        "SELECT preferences FROM users WHERE uuid = ?", (user_uuid,)
+    ).fetchone()
+    try:
+        stored = json.loads(row["preferences"]) if row and row["preferences"] else {}
+    except ValueError:
+        stored = {}
+    return {**USER_PREFERENCES_DEFAULTS, **stored}
+
+
+def get_user_preferences(user_uuid: str) -> Dict[str, Any]:
+    with get_db_connection() as conn:
+        return _read_user_preferences(conn, user_uuid)
+
+
+def update_user_preferences(
+    user_uuid: str, patch: Dict[str, Any], max_bytes: int
+) -> Optional[Dict[str, Any]]:
+    """Merge `patch` into the stored preferences: a dict value is merged key by
+    key, anything else replaces. Read and written in one transaction so two
+    updates at once cannot drop each other. Returns None, storing nothing,
+    when the result would be over `max_bytes`."""
+    with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prefs = _read_user_preferences(conn, user_uuid)
+        for key, value in patch.items():
+            prefs[key] = {**prefs[key], **value} if isinstance(value, dict) else value
+        encoded = json.dumps(prefs)
+        if len(encoded) > max_bytes:
+            conn.rollback()
+            return None
+        conn.execute(
+            "UPDATE users SET preferences = ?, updated_at = CURRENT_TIMESTAMP WHERE uuid = ?",
+            (encoded, user_uuid),
+        )
+        conn.commit()
+    return prefs
 
 
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
@@ -10484,6 +10543,20 @@ def get_annotation_job_by_token(token: str) -> Optional[Dict[str, Any]]:
         )
         row = cursor.fetchone()
         return _parse_annotation_job_row(row) if row else None
+
+
+def mark_annotation_job_welcome_seen(job_uuid: str) -> Optional[str]:
+    """Stamp `welcome_seen_at` the first time only, and return it."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE annotation_jobs SET welcome_seen_at = COALESCE(welcome_seen_at, CURRENT_TIMESTAMP) WHERE uuid = ?",
+            (job_uuid,),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT welcome_seen_at FROM annotation_jobs WHERE uuid = ?", (job_uuid,)
+        ).fetchone()
+    return row["welcome_seen_at"] if row else None
 
 
 def update_annotation_job_visibility(

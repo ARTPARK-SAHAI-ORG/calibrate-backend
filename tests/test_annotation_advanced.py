@@ -394,3 +394,60 @@ def test_public_labelling_routes_show_the_metadata_frozen_at_job_creation(client
     view = client.get(f"/public/annotation-jobs/view/{view_token}")
     assert view.status_code == 200
     assert view.json()["items"][0]["metadata"] == original
+
+
+def test_public_annotation_job_welcome_seen(client):
+    """The labeller's token stamps welcome_seen_at once; other tokens 404."""
+    auth = _signup(client)
+    h = auth["headers"]
+    llm_ev = _llm_ev(client, h)
+    task_uuid = _create_task(client, h, llm_ev)
+    annotator = _create_annotator(client, h)
+    items = client.post(
+        f"/annotation-tasks/{task_uuid}/items",
+        json={"items": [{"payload": llm_item_payload("i1")}]},
+        headers=h,
+    ).json()["item_ids"]
+    job = client.post(
+        f"/annotation-tasks/{task_uuid}/jobs",
+        json={"annotator_ids": [annotator["uuid"]], "item_ids": items},
+        headers=h,
+    ).json()["jobs"][0]
+    token = job["public_token"]
+
+    assert client.get(f"/public/annotation-jobs/{token}").json()["job"]["welcome_seen_at"] is None
+
+    first = client.post(f"/public/annotation-jobs/{token}/welcome-seen")
+    assert first.status_code == 200
+    seen_at = first.json()["welcome_seen_at"]
+    assert seen_at
+
+    # An older date proves the second call keeps the first one, whatever the clock says.
+    import db
+
+    seen_at = "2020-01-01 00:00:00"
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE annotation_jobs SET welcome_seen_at = ? WHERE uuid = ?",
+            (seen_at, job["uuid"]),
+        )
+        conn.commit()
+    second = client.post(f"/public/annotation-jobs/{token}/welcome-seen")
+    assert second.json()["welcome_seen_at"] == seen_at
+    assert client.get(f"/public/annotation-jobs/{token}").json()["job"]["welcome_seen_at"] == seen_at
+
+    client.post(
+        f"/public/annotation-jobs/{token}/annotations",
+        json={
+            "item_id": items[0],
+            "annotations": [{"evaluator_id": llm_ev["uuid"], "value": {"value": True}}],
+        },
+    )
+    view_token = client.patch(
+        f"/annotation-tasks/{task_uuid}/jobs/{job['uuid']}/visibility",
+        json={"is_public": True},
+        headers=h,
+    ).json()["view_token"]
+    assert client.get(f"/public/annotation-jobs/view/{view_token}").json()["job"]["welcome_seen_at"] == seen_at
+    assert client.post(f"/public/annotation-jobs/{view_token}/welcome-seen").status_code == 404
+    assert client.post("/public/annotation-jobs/not-a-token/welcome-seen").status_code == 404
