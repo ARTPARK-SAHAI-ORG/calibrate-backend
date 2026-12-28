@@ -54,13 +54,13 @@ class PreferencesUpdate(BaseModel):
 
 
 @router.get("/me/preferences", summary="Get my preferences", response_model=Preferences)
-async def get_my_preferences(user_id: str = Depends(get_current_user_id)):
+def get_my_preferences(user_id: str = Depends(get_current_user_id)):
     """Get the signed-in user's preferences, with defaults for anything never set."""
     return get_user_preferences(user_id)
 
 
 @router.patch("/me/preferences", summary="Update my preferences", response_model=Preferences)
-async def update_my_preferences(
+def update_my_preferences(
     payload: PreferencesUpdate, user_id: str = Depends(get_current_user_id)
 ):
     """Update some of the signed-in user's preferences and return all of them. The theme is replaced. Each map is merged key by key."""
