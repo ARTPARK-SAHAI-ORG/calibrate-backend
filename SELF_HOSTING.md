@@ -587,4 +587,4 @@ The `calibrate` CLI defaults to the hosted backend. To use it against your self-
 calibrate configure --no-interactive --server-url https://calibrate-backend.<yourdomain.com>
 ```
 
-Interactive `calibrate configure` also prompts for it. Verify with `calibrate whoami` (shows the resolved URL and its source). Resolution is flag > env > config, so you can still override per-call with `--server-url …` or `export CALIBRATE_SERVER_URL=https://…`. Create the API key under Workspace settings → API keys on your instance.
+Interactive `calibrate configure` also prompts for it. Verify with `calibrate whoami` (shows the resolved URL and its source). Resolution is flag > env > config, so you can still override per-call with `--server-url …` or `export CALIBRATE_SERVER_URL=https://…`. Create the API key under Your workspace → API keys on your instance.
