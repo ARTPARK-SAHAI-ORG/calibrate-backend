@@ -1,14 +1,13 @@
 """The signed-in user's own preferences, kept on the account so they follow
 the user from one browser to another."""
 
-import json
 from typing import Annotated, Dict, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 from auth_utils import get_current_user_id
-from db import get_user_preferences, set_user_preferences
+from db import get_user_preferences, update_user_preferences
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -64,10 +63,9 @@ def update_my_preferences(
     payload: PreferencesUpdate, user_id: str = Depends(get_current_user_id)
 ):
     """Update some of the signed-in user's preferences and return all of them. The theme is replaced. Each map is merged key by key."""
-    prefs = get_user_preferences(user_id)
-    for key, value in payload.model_dump(exclude_unset=True).items():
-        prefs[key] = {**prefs[key], **value} if isinstance(value, dict) else value
-    if len(json.dumps(prefs)) > MAX_PREFERENCES_BYTES:
+    prefs = update_user_preferences(
+        user_id, payload.model_dump(exclude_unset=True), MAX_PREFERENCES_BYTES
+    )
+    if prefs is None:
         raise HTTPException(status_code=413, detail="Preferences are too large to store")
-    set_user_preferences(user_id, prefs)
     return prefs

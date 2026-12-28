@@ -95,3 +95,32 @@ def test_needs_sign_in(client):
     assert client.get(URL).status_code == 403
     assert client.patch(URL, json={}).status_code == 403
     assert client.get(URL, headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_updates_at_the_same_time_all_kept(client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    headers = _headers(client)
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        list(
+            pool.map(
+                lambda i: client.patch(
+                    URL, headers=headers, json={"seen_tours": {f"t{i}": True}}
+                ),
+                range(30),
+            )
+        )
+    assert len(client.get(URL, headers=headers).json()["seen_tours"]) == 30
+
+
+def test_unreadable_stored_preferences_fall_back_to_defaults(client):
+    import db
+
+    headers = _headers(client)
+    with db.get_db_connection() as conn:
+        conn.execute(
+            "UPDATE users SET preferences = 'not json' WHERE uuid = (SELECT uuid FROM users ORDER BY id DESC LIMIT 1)"
+        )
+        conn.commit()
+    assert client.get(URL, headers=headers).json()["seen_tours"] == {}
+    assert client.patch(URL, headers=headers, json={"theme": "dark"}).json()["theme"] == "dark"
