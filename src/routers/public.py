@@ -26,7 +26,11 @@ from pydantic import (
 )
 
 from db import (
+    BRANDING_KEY,
     DEFAULT_EVALUATORS_SEED,
+    LABELLING_JOBS_KEY,
+    ORG_SETTINGS_DEFAULTS,
+    get_organization,
     get_evaluator_by_slug,
     get_evaluator_version,
     get_job_by_share_token,
@@ -91,6 +95,7 @@ from utils import (
     enrich_evaluator_runs_with_current_names,
     generate_presigned_download_url,
     get_s3_output_config,
+    org_logo_url,
     load_evaluator_metric_key_map,
     normalize_metrics,
     post_process_provider_results,
@@ -999,6 +1004,13 @@ def _build_annotation_job_payload(
     # sign TTS audio with a long TTL so playback doesn't die mid-session.
     presign_annotation_items_audio(items, task.get("type"))
     annotations = get_annotations_for_job(job["uuid"])
+    org = get_organization(task.get("org_uuid") or "")
+    org_settings = org["settings"] if org else ORG_SETTINGS_DEFAULTS
+    defaults = org_settings[LABELLING_JOBS_KEY]
+
+    def welcome(key: str) -> Any:
+        own = task["settings"][key]
+        return defaults[key] if own is None else own
 
     return {
         "job": {
@@ -1024,6 +1036,15 @@ def _build_annotation_job_payload(
         "items": items,
         "annotations": annotations,
         "read_only": read_only,
+        "branding": {
+            "logo_url": org_logo_url(org_settings),
+            "primary_colour": org_settings[BRANDING_KEY]["primary_colour"],
+        },
+        "welcome": {
+            "heading": welcome("welcome_heading"),
+            "description": welcome("welcome_description"),
+            "show_example_image": welcome("show_example_image"),
+        },
     }
 
 

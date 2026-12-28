@@ -3547,7 +3547,11 @@ def test_writing_one_setting_leaves_the_others_alone(user):
             "comments_enabled": True,
             "show_rating_scores": True,
             "reasoning_mode": "optional",
+            "welcome_heading": None,
+            "welcome_description": None,
+            "show_example_image": True,
         },
+        "branding": {"primary_colour": None, "logo_path": None},
     }
 
 

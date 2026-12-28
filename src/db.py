@@ -1195,6 +1195,13 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+        # A task's own labelling-job settings as a JSON object, see
+        # ANNOTATION_TASK_SETTINGS_DEFAULTS. NULL means it follows the workspace.
+        try:
+            cursor.execute("ALTER TABLE annotation_tasks ADD COLUMN settings TEXT")
+        except sqlite3.OperationalError:
+            pass
+
         # Migration: the annotation-task `type` value `simulation` was renamed to
         # `conversation` (to match the `tests.type` naming for full-conversation
         # judging). Convert existing rows. Idempotent.
@@ -4443,16 +4450,25 @@ TALK_TO_AGENT_KEY = "talk_to_agent"
 # The settings section holding what new labelling jobs start with.
 LABELLING_JOBS_KEY = "labelling_jobs"
 
+# The settings section holding how the workspace's labelling job pages look.
+BRANDING_KEY = "branding"
+
 ORG_SETTINGS_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "model_benchmarking": {"run_models_in_parallel": True},
     TALK_TO_AGENT_KEY: {"default_messages_per_day": DEFAULT_MAX_CHAT_REPLIES_PER_DAY},
-    # What a labelling job uses for each of these it was not given. The keys are
-    # `create_annotation_job` arguments, so a section can be passed straight in.
+    # What a labelling job uses for each of these it was not given. The first
+    # three are `create_annotation_job` arguments; the welcome keys are read
+    # off the workspace each time a job page opens.
     LABELLING_JOBS_KEY: {
         "comments_enabled": True,
         "show_rating_scores": True,
         "reasoning_mode": "optional",
+        "welcome_heading": None,
+        "welcome_description": None,
+        "show_example_image": True,
     },
+    # `logo_path` is written only by the logo endpoints, never by a PATCH.
+    BRANDING_KEY: {"primary_colour": None, "logo_path": None},
 }
 
 
@@ -9307,8 +9323,19 @@ def delete_org_limits(org_uuid: str) -> bool:
 # ============ Annotation Tasks ============
 
 
+# None means the task follows its workspace's `labelling_jobs` value.
+ANNOTATION_TASK_SETTINGS_DEFAULTS: Dict[str, Any] = {
+    "welcome_heading": None,
+    "welcome_description": None,
+    "show_example_image": None,
+}
+
+
 def _parse_annotation_task_row(row: sqlite3.Row) -> Dict[str, Any]:
-    return dict(row)
+    d = dict(row)
+    stored = json.loads(d["settings"]) if d.get("settings") else {}
+    d["settings"] = {**ANNOTATION_TASK_SETTINGS_DEFAULTS, **stored}
+    return d
 
 
 ANNOTATION_TASK_TYPES = ("llm", "llm-general", "stt", "conversation", "tts")
@@ -9404,7 +9431,10 @@ def update_annotation_task(
     task_uuid: str,
     name: Optional[str] = None,
     description: Optional[str] = None,
+    settings: Optional[Dict[str, Any]] = None,
 ) -> bool:
+    """`settings` replaces only the keys it carries; a key set to None goes
+    back to following the workspace."""
     updates: List[str] = []
     params: List[Any] = []
     if name is not None:
@@ -9413,6 +9443,11 @@ def update_annotation_task(
     if description is not None:
         updates.append("description = ?")
         params.append(description)
+    if settings is not None:
+        stored = get_annotation_task(task_uuid)
+        merged = {**(stored["settings"] if stored else {}), **settings}
+        updates.append("settings = ?")
+        params.append(json.dumps(merged))
     if not updates:
         return False
     updates.append("updated_at = CURRENT_TIMESTAMP")

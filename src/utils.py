@@ -1030,6 +1030,14 @@ def presign_audio_path(
 ANNOTATION_AUDIO_URL_EXPIRY_SECONDS = 12 * 3600
 
 
+def org_logo_url(settings: Dict[str, Any]) -> Optional[str]:
+    """A download address for the workspace's logo, or None when it has none."""
+    path = settings["branding"]["logo_path"]
+    return path and generate_presigned_download_url(
+        path, expiration=ANNOTATION_AUDIO_URL_EXPIRY_SECONDS
+    )
+
+
 def messages_with_file(payload: Any) -> List[Dict[str, Any]]:
     """Every message of an annotation item that carries a `file`."""
     if not isinstance(payload, dict):

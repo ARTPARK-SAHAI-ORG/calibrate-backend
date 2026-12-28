@@ -137,9 +137,14 @@ def test_a_new_workspace_reads_every_setting_at_its_default(client):
             "comments_enabled": True,
             "show_rating_scores": True,
             "reasoning_mode": "optional",
+            "welcome_heading": None,
+            "welcome_description": None,
+            "show_example_image": True,
         },
+        "branding": {"primary_colour": None},
     }
     assert org["settings"] == defaults
+    assert org["logo_url"] is None
 
     listed = client.get("/organizations", headers=auth["headers"]).json()
     assert all(o["settings"] == defaults for o in listed)
@@ -162,7 +167,11 @@ def test_the_chat_limit_setting_saves_without_touching_the_other_one(client):
             "comments_enabled": True,
             "show_rating_scores": True,
             "reasoning_mode": "optional",
+            "welcome_heading": None,
+            "welcome_description": None,
+            "show_example_image": True,
         },
+        "branding": {"primary_colour": None},
     }
     for bad in (0, None, "x"):
         refused = client.patch(
@@ -189,9 +198,15 @@ def test_the_labelling_defaults_save_one_at_a_time(client):
         "comments_enabled": False,
         "show_rating_scores": True,
         "reasoning_mode": "hidden",
+        "welcome_heading": None,
+        "welcome_description": None,
+        "show_example_image": True,
     }
     for bad in (
         {"comments_enabled": None},
+        {"show_example_image": None},
+        {"welcome_heading": "x" * 201},
+        {"welcome_description": "x" * 20001},
         {"reasoning_mode": "sometimes"},
         {"comments": False},
     ):
@@ -310,6 +325,138 @@ def test_non_member_cannot_change_the_settings(client):
         headers=other["headers"],
     )
     assert resp.status_code == 404
+
+
+def test_the_welcome_window_and_colour_save_and_clear_with_null(client):
+    h = _signup(client)["headers"]
+    org = client.post("/organizations", json={"name": "Brand"}, headers=h).json()
+    url = f"/organizations/{org['uuid']}"
+    chosen = {
+        "labelling_jobs": {
+            "welcome_heading": "Welcome",
+            "welcome_description": "<p>Read <b>each</b> reply</p>",
+            "show_example_image": False,
+        },
+        "branding": {"primary_colour": "#1a73E8"},
+    }
+    saved = client.patch(url, json={"settings": chosen}, headers=h).json()["settings"]
+    assert saved["labelling_jobs"]["welcome_heading"] == "Welcome"
+    assert saved["labelling_jobs"]["welcome_description"] == "<p>Read <b>each</b> reply</p>"
+    assert saved["labelling_jobs"]["show_example_image"] is False
+    assert saved["branding"] == {"primary_colour": "#1a73E8"}
+
+    cleared = client.patch(
+        url,
+        json={
+            "settings": {
+                "labelling_jobs": {"welcome_heading": None, "welcome_description": None},
+                "branding": {"primary_colour": None},
+            }
+        },
+        headers=h,
+    ).json()["settings"]
+    assert cleared["labelling_jobs"]["welcome_heading"] is None
+    assert cleared["labelling_jobs"]["welcome_description"] is None
+    assert cleared["labelling_jobs"]["show_example_image"] is False
+    assert cleared["branding"] == {"primary_colour": None}
+
+
+@pytest.mark.parametrize(
+    "branding",
+    [
+        {"primary_colour": "red"},
+        {"primary_colour": "#12345"},
+        {"primary_colour": "#1234567"},
+        {"logo_path": "org-logos/x/y.png"},
+    ],
+)
+def test_a_bad_colour_or_a_logo_path_is_refused(client, branding):
+    h = _signup(client)["headers"]
+    org = client.post("/organizations", json={"name": "Bad"}, headers=h).json()
+    resp = client.patch(
+        f"/organizations/{org['uuid']}", json={"settings": {"branding": branding}}, headers=h
+    )
+    assert resp.status_code == 422
+
+
+def _image(fmt="PNG", size=(120, 100)):
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", size, "white").save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+def _upload_logo(client, h, org_uuid, data, name="logo.png"):
+    with patch("routers.organizations.upload_file_to_s3") as store, patch(
+        "utils.generate_presigned_download_url",
+        side_effect=lambda key, **_: f"https://signed/{key}",
+    ):
+        resp = client.post(
+            f"/organizations/{org_uuid}/logo", files={"file": (name, data)}, headers=h
+        )
+        listed = client.get("/organizations", headers=h).json()
+    return resp, store, listed
+
+
+@pytest.mark.parametrize("fmt, extension", [("PNG", ".png"), ("JPEG", ".jpg")])
+def test_a_logo_is_stored_and_signed_until_it_is_deleted(client, fmt, extension):
+    h = _signup(client)["headers"]
+    org = client.post("/organizations", json={"name": "Logo"}, headers=h).json()
+
+    resp, store, listed = _upload_logo(client, h, org["uuid"], _image(fmt), name="x.bin")
+    assert resp.status_code == 200, resp.text
+    path = store.call_args.args[3]
+    assert path.startswith(f"org-logos/{org['uuid']}/") and path.endswith(extension)
+    assert resp.json()["logo_url"] == f"https://signed/{path}"
+    assert resp.json()["member_role"] == "owner"
+    assert "logo_path" not in resp.json()["settings"]["branding"]
+    assert next(o for o in listed if o["uuid"] == org["uuid"])["logo_url"] == f"https://signed/{path}"
+
+    deleted = client.delete(f"/organizations/{org['uuid']}/logo", headers=h)
+    assert deleted.status_code == 200
+    assert deleted.json()["logo_url"] is None
+
+
+@pytest.mark.parametrize(
+    "data, detail",
+    [
+        (_image(size=(99, 300)), "Choose a PNG or JPG that is at least 100 × 100 px"),
+        (_image("GIF"), "Choose a PNG or JPG that is 5 MB or smaller"),
+        (b"not an image", "Choose a PNG or JPG that is 5 MB or smaller"),
+        (_image()[:40], "Choose a PNG or JPG that is 5 MB or smaller"),
+    ],
+    ids=["too small", "gif", "not an image", "cut short"],
+)
+def test_a_logo_that_is_not_a_big_enough_png_or_jpg_is_refused(client, data, detail):
+    h = _signup(client)["headers"]
+    org = client.post("/organizations", json={"name": "NoLogo"}, headers=h).json()
+    resp, store, _ = _upload_logo(client, h, org["uuid"], data)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == detail
+    store.assert_not_called()
+
+
+def test_a_logo_over_5_mb_is_refused(client):
+    h = _signup(client)["headers"]
+    org = client.post("/organizations", json={"name": "Huge"}, headers=h).json()
+    with patch("routers.organizations.MAX_LOGO_BYTES", 10):
+        resp, store, _ = _upload_logo(client, h, org["uuid"], _image())
+    assert resp.status_code == 413
+    assert resp.json()["detail"] == "Choose a PNG or JPG that is 5 MB or smaller"
+    store.assert_not_called()
+
+
+def test_non_member_cannot_change_the_logo(client):
+    owner = _signup(client)
+    org = client.post("/organizations", json={"name": "Mine"}, headers=owner["headers"]).json()
+    other = _signup(client)["headers"]
+    resp, store, _ = _upload_logo(client, other, org["uuid"], _image())
+    assert resp.status_code == 404
+    store.assert_not_called()
+    assert client.delete(f"/organizations/{org['uuid']}/logo", headers=other).status_code == 404
 
 
 def test_personal_org_lookup_is_implicit_default(client):
