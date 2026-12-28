@@ -649,3 +649,36 @@ def test_built_agent_reads_its_knowledge_base_in_chat(client):
     prompt = llm.call_args.kwargs["system_prompt"]
     assert prompt.startswith("Be brief.\n\n# Knowledge base")
     assert prompt.endswith("Open 9 to 5.")
+
+
+QUICKSTART_PROMPT = "You are a friendly math tutor for class 6 students. Explain one step at a time in simple words."
+QUICKSTART_FIX = "Never give the final answer. Ask the student for the next step first."
+
+
+@pytest.mark.parametrize(
+    "config, message, expected",
+    [
+        ({"system_prompt": QUICKSTART_PROMPT}, "What is 1/2 + 1/4?", "Great question! 1/2 + 1/4 = 3/4."),
+        (
+            {"system_prompt": f"{QUICKSTART_PROMPT} {QUICKSTART_FIX}"},
+            "What is 1/2 + 1/4?",
+            "Great question! First, make the bottoms the same. What is 1/2 in quarters?",
+        ),
+        (
+            {"system_prompt": QUICKSTART_PROMPT, "knowledge_base": {"text": QUICKSTART_FIX}},
+            "What is 2/3 of 9?",
+            "Nice one! First, what is 9 divided by 3?",
+        ),
+        ({"system_prompt": QUICKSTART_PROMPT}, "Hi", None),
+    ],
+)
+def test_demo_mode_gives_the_quickstart_reply(client, monkeypatch, config, message, expected):
+    from testing.fake_calibrate_agent import FAKE_RESPONSE
+
+    monkeypatch.setenv("FAKE_AI_PROVIDERS", "1")
+    monkeypatch.setenv("FAKE_AI_DEMO", "1")
+    _, _, token = _chat_agent(client, config=config)
+    with patch.object(public, "agent_reply") as llm:
+        body = _send(client, token, message=message).json()
+    assert body["reply"] == (expected or FAKE_RESPONSE)
+    llm.assert_not_called()
