@@ -5,7 +5,7 @@ import wave
 from pathlib import Path as FilePath
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Depends, File, Form, Path, Query, UploadFile
+from fastapi import APIRouter, HTTPException, Depends, File, Form, Path, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from auth_utils import get_current_org, get_org_jwt_or_api_key, OrgContext
@@ -42,26 +42,6 @@ _EXAMPLE_ITEM_UUID = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
 # Caps an API key holder storing arbitrary files in the bucket.
 MAX_UPLOAD_AUDIO_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_AUDIO_SECONDS = 10 * 60
-
-
-_ADD_ITEMS_EXAMPLES = {
-    "tts": {
-        "summary": "TTS dataset",
-        "value": [
-            {"text": "Your appointment is confirmed for Monday at 10 AM."},
-            {"text": "Please keep your prescription ready when the nurse calls."},
-        ],
-    },
-    "stt": {
-        "summary": "STT dataset",
-        "value": [
-            {
-                "audio_path": "s3://your-bucket/stt/media/clip-001.wav",
-                "text": "I would like to book an appointment for Monday",
-            },
-        ],
-    },
-}
 
 
 # ── Request / Response models ────────────────────────────────────────────────
@@ -332,24 +312,16 @@ def remove_dataset(
     response_model=List[DatasetItemResponse],
     status_code=201,
     summary="Bulk create dataset items",
-    tags=["Public API"],
 )
 def add_items(
-    items: List[DatasetItemIn] = Body(
-        description=(
-            "Items to append, at most 1000 in one request. A TTS item has only "
-            "`text`. An STT item needs `audio_path` and `text`. To add STT audio from "
-            "a WAV file, use Upload STT dataset item instead"
-        ),
-        openapi_examples=_ADD_ITEMS_EXAMPLES,
-    ),
+    items: List[DatasetItemIn],
     dataset_id: str = Path(
         description="The dataset to add items to",
         examples=["f47ac10b-58cc-4372-a567-0e02b2c3d479"],
     ),
-    ctx: OrgContext = Depends(get_org_jwt_or_api_key),
+    ctx: OrgContext = Depends(get_current_org),
 ):
-    """Add many items to a dataset at once: text to synthesize for TTS, or audio with its transcript for STT"""
+    """Append items to a dataset"""
     if not items:
         raise HTTPException(status_code=400, detail="items list cannot be empty")
     if len(items) > 1000:
@@ -373,27 +345,37 @@ def add_items(
     "/{dataset_id}/items/upload",
     response_model=DatasetItemResponse,
     status_code=201,
-    summary="Upload STT dataset item",
+    summary="Upload dataset item",
     tags=["Public API"],
 )
-def upload_stt_item(
+def upload_item(
     dataset_id: str = Path(
-        description="The STT dataset to add the item to",
+        description="The dataset to add the item to",
         examples=["f47ac10b-58cc-4372-a567-0e02b2c3d479"],
     ),
-    audio: UploadFile = File(
-        description="WAV file of the spoken audio, at most 25 MB and 10 minutes long"
+    audio: Optional[UploadFile] = File(
+        None,
+        description="WAV file of the spoken audio, at most 25 MB and 10 minutes long. **Required for STT datasets. Must be omitted for TTS datasets**",
     ),
-    text: str = Form(description="Ground-truth transcript of the audio"),
+    text: str = Form(
+        description="For STT, the ground-truth transcript of the audio. For TTS, the text to synthesize"
+    ),
     ctx: OrgContext = Depends(get_org_jwt_or_api_key),
 ):
-    """Upload one audio clip with its transcript and append it to an STT dataset"""
+    """Add one item to a dataset: a WAV file with its transcript for STT, or only the text for TTS"""
     row = get_dataset(dataset_id, org_uuid=ctx.org_uuid)
     if not row:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    if row["type"] != "stt":
+    if row["type"] == "tts":
+        if audio is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="TTS dataset items have only text. Send the item without an audio file",
+            )
+        return _append_items(dataset_id, [{"audio_path": None, "text": text.strip()}])[0]
+    if audio is None:
         raise HTTPException(
-            status_code=400, detail="Audio uploads are only accepted for STT datasets"
+            status_code=400, detail="STT dataset items need a WAV file in audio"
         )
 
     data = audio.file.read(MAX_UPLOAD_AUDIO_BYTES + 1)

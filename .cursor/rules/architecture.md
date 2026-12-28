@@ -314,10 +314,11 @@ The JWT token contains the user's UUID and is validated on every protected endpo
 - `GET /datasets/{dataset_id}` - Get dataset with all items
 - `PATCH /datasets/{dataset_id}` - Rename a dataset
 - `DELETE /datasets/{dataset_id}` - Soft delete a dataset and all its items
-- `POST /datasets/{dataset_id}/items` - Add items to a dataset (up to 1000; public, accepts an API key)
+- `POST /datasets/{dataset_id}/items` - Add items to a dataset
+- `POST /datasets/{dataset_id}/items/upload` - Add one item: an STT dataset needs a WAV file (25 MB, 10 minutes) plus `text`; a TTS dataset takes only `text` and refuses a file
 - `DELETE /datasets/{dataset_id}/items/{item_uuid}` - Soft delete a single item
 
-Create, get, bulk add items and upload STT item also accept an API key (they are in the public API). The rest require JWT auth. Every DB operation is scoped to the authenticated user (`user_id` is always required, never optional).
+Create, get and upload dataset item also accept an API key (they are in the public API). The rest require JWT auth. Every DB operation is scoped to the authenticated user (`user_id` is always required, never optional).
 
 #### Evaluation & Testing (all require JWT auth)
 
