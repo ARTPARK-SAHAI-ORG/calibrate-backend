@@ -1196,6 +1196,13 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+        # A task's own labelling-job settings as a JSON object, see
+        # ANNOTATION_TASK_SETTINGS_DEFAULTS. NULL means it follows the workspace.
+        try:
+            cursor.execute("ALTER TABLE annotation_tasks ADD COLUMN settings TEXT")
+        except sqlite3.OperationalError:
+            pass
+
         # Migration: the annotation-task `type` value `simulation` was renamed to
         # `conversation` (to match the `tests.type` naming for full-conversation
         # judging). Convert existing rows. Idempotent.
@@ -1393,6 +1400,18 @@ def init_db():
         # a setting added later needs no backfill.
         try:
             cursor.execute("ALTER TABLE organizations ADD COLUMN settings TEXT")
+        except sqlite3.OperationalError:
+            pass
+
+        # A user's own preferences as a JSON object, see USER_PREFERENCES_DEFAULTS.
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN preferences TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            cursor.execute(
+                "ALTER TABLE annotation_jobs ADD COLUMN welcome_seen_at TIMESTAMP DEFAULT NULL"
+            )
         except sqlite3.OperationalError:
             pass
 
@@ -4110,6 +4129,53 @@ def get_user(user_uuid: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+USER_PREFERENCES_DEFAULTS: Dict[str, Any] = {
+    "theme": None,
+    "seen_tours": {},
+    "skip_welcome_defaults_question": {},
+}
+
+
+def _read_user_preferences(conn, user_uuid: str) -> Dict[str, Any]:
+    row = conn.execute(
+        "SELECT preferences FROM users WHERE uuid = ?", (user_uuid,)
+    ).fetchone()
+    try:
+        stored = json.loads(row["preferences"]) if row and row["preferences"] else {}
+    except ValueError:
+        stored = {}
+    return {**USER_PREFERENCES_DEFAULTS, **stored}
+
+
+def get_user_preferences(user_uuid: str) -> Dict[str, Any]:
+    with get_db_connection() as conn:
+        return _read_user_preferences(conn, user_uuid)
+
+
+def update_user_preferences(
+    user_uuid: str, patch: Dict[str, Any], max_bytes: int
+) -> Optional[Dict[str, Any]]:
+    """Merge `patch` into the stored preferences: a dict value is merged key by
+    key, anything else replaces. Read and written in one transaction so two
+    updates at once cannot drop each other. Returns None, storing nothing,
+    when the result would be over `max_bytes`."""
+    with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prefs = _read_user_preferences(conn, user_uuid)
+        for key, value in patch.items():
+            prefs[key] = {**prefs[key], **value} if isinstance(value, dict) else value
+        encoded = json.dumps(prefs)
+        if len(encoded) > max_bytes:
+            conn.rollback()
+            return None
+        conn.execute(
+            "UPDATE users SET preferences = ?, updated_at = CURRENT_TIMESTAMP WHERE uuid = ?",
+            (encoded, user_uuid),
+        )
+        conn.commit()
+    return prefs
+
+
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     """Get a user by email. Matches the lowercase-normalized form so callers
     can pass user-provided strings of any casing."""
@@ -4432,16 +4498,25 @@ TALK_TO_AGENT_KEY = "talk_to_agent"
 # The settings section holding what new labelling jobs start with.
 LABELLING_JOBS_KEY = "labelling_jobs"
 
+# The settings section holding how the workspace's labelling job pages look.
+BRANDING_KEY = "branding"
+
 ORG_SETTINGS_DEFAULTS: Dict[str, Dict[str, Any]] = {
     "model_benchmarking": {"run_models_in_parallel": True},
     TALK_TO_AGENT_KEY: {"default_messages_per_day": DEFAULT_MAX_CHAT_REPLIES_PER_DAY},
-    # What a labelling job uses for each of these it was not given. The keys are
-    # `create_annotation_job` arguments, so a section can be passed straight in.
+    # What a labelling job uses for each of these it was not given. The first
+    # three are `create_annotation_job` arguments; the welcome keys are read
+    # off the workspace each time a job page opens.
     LABELLING_JOBS_KEY: {
         "comments_enabled": True,
         "show_rating_scores": True,
         "reasoning_mode": "optional",
+        "welcome_heading": None,
+        "welcome_description": None,
+        "show_example_image": True,
     },
+    # `logo_path` is written only by the logo endpoints, never by a PATCH.
+    BRANDING_KEY: {"primary_colour": None, "logo_path": None},
 }
 
 
@@ -9296,8 +9371,19 @@ def delete_org_limits(org_uuid: str) -> bool:
 # ============ Annotation Tasks ============
 
 
+# None means the task follows its workspace's `labelling_jobs` value.
+ANNOTATION_TASK_SETTINGS_DEFAULTS: Dict[str, Any] = {
+    "welcome_heading": None,
+    "welcome_description": None,
+    "show_example_image": None,
+}
+
+
 def _parse_annotation_task_row(row: sqlite3.Row) -> Dict[str, Any]:
-    return dict(row)
+    d = dict(row)
+    stored = json.loads(d["settings"]) if d.get("settings") else {}
+    d["settings"] = {**ANNOTATION_TASK_SETTINGS_DEFAULTS, **stored}
+    return d
 
 
 ANNOTATION_TASK_TYPES = ("llm", "llm-general", "stt", "conversation", "tts")
@@ -9393,7 +9479,10 @@ def update_annotation_task(
     task_uuid: str,
     name: Optional[str] = None,
     description: Optional[str] = None,
+    settings: Optional[Dict[str, Any]] = None,
 ) -> bool:
+    """`settings` replaces only the keys it carries; a key set to None goes
+    back to following the workspace."""
     updates: List[str] = []
     params: List[Any] = []
     if name is not None:
@@ -9402,6 +9491,11 @@ def update_annotation_task(
     if description is not None:
         updates.append("description = ?")
         params.append(description)
+    if settings is not None:
+        stored = get_annotation_task(task_uuid)
+        merged = {**(stored["settings"] if stored else {}), **settings}
+        updates.append("settings = ?")
+        params.append(json.dumps(merged))
     if not updates:
         return False
     updates.append("updated_at = CURRENT_TIMESTAMP")
@@ -10441,6 +10535,20 @@ def get_annotation_job_by_token(token: str) -> Optional[Dict[str, Any]]:
         )
         row = cursor.fetchone()
         return _parse_annotation_job_row(row) if row else None
+
+
+def mark_annotation_job_welcome_seen(job_uuid: str) -> Optional[str]:
+    """Stamp `welcome_seen_at` the first time only, and return it."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE annotation_jobs SET welcome_seen_at = COALESCE(welcome_seen_at, CURRENT_TIMESTAMP) WHERE uuid = ?",
+            (job_uuid,),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT welcome_seen_at FROM annotation_jobs WHERE uuid = ?", (job_uuid,)
+        ).fetchone()
+    return row["welcome_seen_at"] if row else None
 
 
 def update_annotation_job_visibility(

@@ -14,6 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _any_inline_audio_path():
+    """These tests send made-up recording paths; whose recording it is has its own tests."""
+    with patch("dataset_utils.require_own_audio_paths"):
+        yield
+
+
 @pytest.fixture(scope="module")
 def app():
     import main as main_mod
@@ -1539,7 +1546,7 @@ def test_stt_run_fails_with_the_unreadable_keys_message():
 
     from routers.stt import STTEvaluationRequest, run_evaluation_task
 
-    message = "Your saved provider keys cannot be read. Add them again in Workspace settings."
+    message = "Your saved provider keys cannot be read. Add them again under Your workspace → Bring your own keys (BYOK)."
     job, _ = _eval_job("stt-eval", {"evaluators": []})
     with patch("routers.stt.provider_env", side_effect=RuntimeError(message)), \
             patch("routers.stt.subprocess.Popen") as popen, \

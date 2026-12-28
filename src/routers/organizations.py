@@ -3,9 +3,14 @@
 Create workspaces, update them, and add or remove members.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Path
+import io
+import tempfile
+import uuid
+
+from fastapi import APIRouter, Depends, File, HTTPException, Path, UploadFile
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from auth_utils import (
     OrgContext,
@@ -20,9 +25,17 @@ from mailer import (
     frontend_url,
     send_email,
 )
-from utils import MemberRoleLiteral, ReasoningMode
+from utils import (
+    MemberRoleLiteral,
+    ReasoningMode,
+    get_s3_client,
+    get_s3_output_config,
+    org_logo_url,
+    upload_file_to_s3,
+)
 from routers.org_limits import ensure_daily_message_limit_allowed
 from db import (
+    BRANDING_KEY,
     TALK_TO_AGENT_KEY,
     add_organization_member,
     add_organization_member_by_user_id,
@@ -83,10 +96,40 @@ _REASONING_MODE_DESCRIPTION = (
 )
 
 
+MAX_WELCOME_HEADING_CHARS = 200
+MAX_WELCOME_DESCRIPTION_CHARS = 20000
+WELCOME_HEADING_DESCRIPTION = (
+    "Heading of the welcome window an annotator sees on opening a labelling job"
+)
+WELCOME_DESCRIPTION_DESCRIPTION = (
+    "Text of the welcome window, as HTML from a rich text editor"
+)
+SHOW_EXAMPLE_IMAGE_DESCRIPTION = (
+    "Whether the welcome window shows the example picture of a labelling job"
+)
+_PRIMARY_COLOUR_DESCRIPTION = (
+    "Main colour of the workspace's labelling job pages, as a hex code. "
+    "`null` uses the Calibrate colour"
+)
+
+
 class LabellingJobsSettings(BaseModel):
     comments_enabled: bool = Field(description=_COMMENTS_ENABLED_DESCRIPTION)
     show_rating_scores: bool = Field(description=_SHOW_RATING_SCORES_DESCRIPTION)
     reasoning_mode: ReasoningMode = Field(description=_REASONING_MODE_DESCRIPTION)
+    welcome_heading: Optional[str] = Field(
+        description=f"{WELCOME_HEADING_DESCRIPTION}. `null` uses the default heading"
+    )
+    welcome_description: Optional[str] = Field(
+        description=f"{WELCOME_DESCRIPTION_DESCRIPTION}. `null` uses the default text"
+    )
+    show_example_image: bool = Field(description=SHOW_EXAMPLE_IMAGE_DESCRIPTION)
+
+
+class BrandingSettings(BaseModel):
+    primary_colour: Optional[str] = Field(
+        description=_PRIMARY_COLOUR_DESCRIPTION, examples=["#1A73E8"]
+    )
 
 
 class OrganizationSettings(BaseModel):
@@ -100,6 +143,9 @@ class OrganizationSettings(BaseModel):
     )
     labelling_jobs: LabellingJobsSettings = Field(
         description="What a new labelling job uses for each setting it is not given"
+    )
+    branding: BrandingSettings = Field(
+        description="How this workspace's labelling job pages look"
     )
 
 
@@ -137,6 +183,31 @@ class LabellingJobsSettingsUpdate(BaseModel):
         None,
         description=f"{_REASONING_MODE_DESCRIPTION}. Omit to leave it as it is",
     )
+    welcome_heading: Optional[str] = Field(
+        None,
+        max_length=MAX_WELCOME_HEADING_CHARS,
+        description=f"{WELCOME_HEADING_DESCRIPTION}. Send `null` to use the default heading. Omit to leave it as it is",
+    )
+    welcome_description: Optional[str] = Field(
+        None,
+        max_length=MAX_WELCOME_DESCRIPTION_CHARS,
+        description=f"{WELCOME_DESCRIPTION_DESCRIPTION}. Send `null` to use the default text. Omit to leave it as it is",
+    )
+    show_example_image: bool = Field(
+        None,
+        description=f"{SHOW_EXAMPLE_IMAGE_DESCRIPTION}. Omit to leave it as it is",
+    )
+
+
+class BrandingSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    primary_colour: Optional[str] = Field(
+        None,
+        pattern=r"^#[0-9a-fA-F]{6}$",
+        description=f"{_PRIMARY_COLOUR_DESCRIPTION}. Omit to leave it as it is",
+        examples=["#1A73E8"],
+    )
 
 
 class OrganizationSettingsUpdate(BaseModel):
@@ -153,6 +224,10 @@ class OrganizationSettingsUpdate(BaseModel):
     labelling_jobs: Optional[LabellingJobsSettingsUpdate] = Field(
         None,
         description="What a new labelling job uses for each setting it is not given. Omit to leave the whole section as it is",
+    )
+    branding: Optional[BrandingSettingsUpdate] = Field(
+        None,
+        description="How this workspace's labelling job pages look. Omit to leave the whole section as it is",
     )
 
 
@@ -178,8 +253,18 @@ class OrganizationResponse(BaseModel):
         None,
         description="Your role in this workspace",
     )
+    logo_url: Optional[str] = Field(
+        None,
+        description="Address to download the workspace's logo from, valid for 12 hours",
+    )
     created_at: str = Field(description="When the workspace was created (ISO 8601 UTC)")
     updated_at: str = Field(description="When the workspace was last updated (ISO 8601 UTC)")
+
+
+def _org_response(org: Dict[str, Any], role: Optional[str] = None) -> OrganizationResponse:
+    return OrganizationResponse(
+        **{"member_role": role, **org}, logo_url=org_logo_url(org["settings"])
+    )
 
 
 class CreateOrganizationRequest(BaseModel):
@@ -311,7 +396,7 @@ def get_current_workspace(ctx: OrgContext = Depends(get_org_jwt_or_api_key)):
 @router.get("", response_model=List[OrganizationResponse], summary="List workspaces")
 def list_orgs(user_id: str = Depends(get_current_user_id)):
     """List every workspace you are an active member of"""
-    return [OrganizationResponse(**o) for o in list_organizations_for_user(user_id)]
+    return [_org_response(o) for o in list_organizations_for_user(user_id)]
 
 
 @router.post("", response_model=OrganizationResponse, status_code=201, summary="Create workspace")
@@ -322,7 +407,7 @@ def create_org(
     """Create a new (non-personal) workspace with you as owner"""
     org_uuid = create_organization(name=request.name, owner_user_id=user_id)
     org = get_organization(org_uuid)
-    return OrganizationResponse(**org, member_role="owner")
+    return _org_response(org, "owner")
 
 
 @router.patch("/{org_uuid}", response_model=OrganizationResponse, summary="Update workspace")
@@ -350,8 +435,65 @@ def update_org(
     if default is not None:
         ensure_daily_message_limit_allowed(default, org_uuid)
     update_organization(org_uuid, **fields)
-    org = get_organization(org_uuid)
-    return OrganizationResponse(**org, member_role=role)
+    return _org_response(get_organization(org_uuid), role)
+
+
+MAX_LOGO_BYTES = 5 * 1024 * 1024
+MIN_LOGO_SIDE_PX = 100
+_LOGO_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg"}
+
+
+@router.post("/{org_uuid}/logo", response_model=OrganizationResponse, summary="Upload workspace logo")
+def upload_org_logo(
+    org_uuid: str = Path(
+        description="The workspace to set the logo of. You must be a member",
+        examples=["f47ac10b-58cc-4372-a567-0e02b2c3d479"],
+    ),
+    file: UploadFile = File(
+        description="PNG or JPG, at most 5 MB and at least 100 by 100 pixels"
+    ),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Set the logo shown on the workspace's labelling job pages, replacing any logo it had"""
+    role = _require_membership(org_uuid, user_id)
+    data = file.file.read(MAX_LOGO_BYTES + 1)
+    if len(data) > MAX_LOGO_BYTES:
+        raise HTTPException(status_code=413, detail="Choose a PNG or JPG that is 5 MB or smaller")
+    try:
+        image = Image.open(io.BytesIO(data))
+        extension = _LOGO_EXTENSIONS.get(image.format)
+        size = image.size
+        image.verify()
+    except Exception:
+        extension = None
+    if extension is None:
+        raise HTTPException(status_code=400, detail="Choose a PNG or JPG that is 5 MB or smaller")
+    if min(size) < MIN_LOGO_SIDE_PX:
+        raise HTTPException(
+            status_code=400, detail="Choose a PNG or JPG that is at least 100 × 100 px"
+        )
+
+    path = f"org-logos/{org_uuid}/{uuid.uuid4()}{extension}"
+    with tempfile.NamedTemporaryFile(suffix=extension) as temp:
+        temp.write(data)
+        temp.flush()
+        upload_file_to_s3(get_s3_client(), temp.name, get_s3_output_config(), path)
+    update_organization(org_uuid, settings={BRANDING_KEY: {"logo_path": path}})
+    return _org_response(get_organization(org_uuid), role)
+
+
+@router.delete("/{org_uuid}/logo", response_model=OrganizationResponse, summary="Delete workspace logo")
+def delete_org_logo(
+    org_uuid: str = Path(
+        description="The workspace to remove the logo from. You must be a member",
+        examples=["f47ac10b-58cc-4372-a567-0e02b2c3d479"],
+    ),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Remove the workspace's logo, so its labelling job pages show none"""
+    role = _require_membership(org_uuid, user_id)
+    update_organization(org_uuid, settings={BRANDING_KEY: {"logo_path": None}})
+    return _org_response(get_organization(org_uuid), role)
 
 
 @router.get("/{org_uuid}/members", response_model=List[MemberResponse], summary="List members")
@@ -508,4 +650,4 @@ def accept_invite(
         _email_owner(
             org["uuid"], org["name"], user_id, MEMBER_JOINED_TEMPLATE, get_user(user_id)
         )
-    return OrganizationResponse(**org, member_role=get_member_role(org["uuid"], user_id))
+    return _org_response(org, get_member_role(org["uuid"], user_id))

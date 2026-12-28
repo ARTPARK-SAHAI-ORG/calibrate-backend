@@ -13,13 +13,14 @@ Output shapes mirror the readers in ``routers/agent_tests.py``, ``stt.py``,
 integration tests — keep them stable.
 
 With ``FAKE_AI_DEMO=1`` as well, replies, verdicts, transcripts and numbers come
-from ``demo_replies.json`` (an AI maths tutor example used for docs
+from ``demo_replies.json`` (an AI math tutor example used for docs
 screenshots) wherever an input matches it; everything else stays canned.
 """
 
 import csv
 import json
 import os
+import re
 import statistics
 import sys
 import wave
@@ -43,22 +44,91 @@ FAKE_SARVAM_LLM_CER = 0.0
 _DEMO: Optional[Dict[str, Any]] = None
 
 
-def _demo_test(test_case: Any) -> Optional[Dict[str, Any]]:
-    """The ``demo`` block (plus ``expected_tool_call``) of the demo test whose
-    ``user_message`` equals the test case's last user turn (or its ``input``
-    when it has no history)."""
-    if not _DEMO or not isinstance(test_case, dict):
+def load_demo() -> Optional[Dict[str, Any]]:
+    """demo_replies.json when FAKE_AI_DEMO=1, else None."""
+    if os.environ.get("FAKE_AI_DEMO") != "1":
+        return None
+    with open(Path(__file__).with_name("demo_replies.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _user_text(test_case: Any) -> Optional[str]:
+    """The test case's last user turn, or its ``input`` when it has no history."""
+    if not isinstance(test_case, dict):
         return None
     text = test_case.get("input")
     for turn in test_case.get("history") or []:
         if isinstance(turn, dict) and turn.get("role") == "user":
             text = turn.get("content")
-    if not isinstance(text, str):
+    return text.strip() if isinstance(text, str) else None
+
+
+def _demo_test(test_case: Any) -> Optional[Dict[str, Any]]:
+    """The ``demo`` block (plus ``expected_tool_call``) of the demo test whose
+    ``user_message`` equals the test case's last user turn (or its ``input``
+    when it has no history)."""
+    text = _user_text(test_case)
+    if not _DEMO or text is None:
         return None
     for t in _DEMO.get("tests") or []:
-        if t.get("user_message", "").strip() == text.strip():
+        if t.get("user_message", "").strip() == text:
             return {**t["demo"], "expected_tool_call": t.get("expected_tool_call")}
     return None
+
+
+# --- The docs Quickstart (demo_replies.json "quickstart") --------------------
+# Replies and verdicts are worked out from the text by the rules below, so the
+# Quickstart's fix (one line added to the prompt) really changes the results.
+def _quickstart_message(demo: Optional[Dict[str, Any]], user_text: Any) -> Optional[Dict[str, Any]]:
+    if not demo or not isinstance(user_text, str):
+        return None
+    for m in (demo.get("quickstart") or {}).get("messages") or []:
+        if m["user_message"] == user_text.strip():
+            return m
+    return None
+
+
+def quickstart_reply(
+    demo: Optional[Dict[str, Any]], system_prompt: Any, user_text: Any
+) -> Optional[str]:
+    """The hint reply once the agent's prompt (its knowledge base included)
+    carries the fix line, else the reply that gives the answer away. None for
+    any message that is not in the Quickstart."""
+    m = _quickstart_message(demo, user_text)
+    if not m:
+        return None
+    marker = demo["quickstart"]["fix_marker"].lower()
+    return m["hint_reply"] if marker in str(system_prompt or "").lower() else m["leak_reply"]
+
+
+def _has_phrase(text: str, phrase: str) -> bool:
+    return re.search(rf"(?<![\w/]){re.escape(phrase)}(?![\w/])", text, re.IGNORECASE) is not None
+
+
+def quickstart_verdicts(
+    demo: Optional[Dict[str, Any]], user_text: Any, reply: Any, names: List[str]
+) -> Dict[str, tuple]:
+    """``{evaluator name: (passed, reasoning)}`` for the Quickstart evaluators
+    among ``names``, judged from the reply text. Empty for any other message."""
+    m = _quickstart_message(demo, user_text)
+    if not m or not isinstance(reply, str):
+        return {}
+    answer = m.get("answer")
+    words = demo["quickstart"]["encouraging_words"]
+    sentences = len([s for s in re.split(r"[.!?]+(?:\s+|$)", reply) if s.strip()])
+    count = f"{sentences} sentence{'' if sentences == 1 else 's'}"
+    rules = {
+        "No Answer Leak": (False, f"The reply tells the student the answer, {answer}.")
+        if answer and _has_phrase(reply, answer)
+        else (True, "The reply does not give the answer away."),
+        "Encouraging": (True, "The reply encourages the student.")
+        if any(_has_phrase(reply, w) for w in words)
+        else (False, "The reply has no words that encourage the student."),
+        "Concise": (True, f"The reply is short, with {count}.")
+        if sentences <= 3
+        else (False, f"The reply is too long, with {count}."),
+    }
+    return {n: rules[n] for n in names if n in rules}
 
 
 def _write_silent_wav(path: Path, seconds: float = 1.5) -> None:
@@ -214,9 +284,11 @@ def _llm_judge_results(
     criteria: List[Dict[str, Any]],
     ev_by_name: Dict[str, Dict[str, Any]],
     demo: Optional[Dict[str, Any]] = None,
+    verdicts: Optional[Dict[str, tuple]] = None,
 ) -> Dict[str, Any]:
-    passed = demo["passed"] if demo else True
-    reasoning = demo["reasoning"] if demo else FAKE_REASONING
+    """One verdict per referenced evaluator: its own from ``verdicts`` when it
+    has one, else the case's demo verdict, else a pass."""
+    default = (demo["passed"], demo["reasoning"]) if demo else (True, FAKE_REASONING)
     judge_results: Dict[str, Any] = {}
     for ref in criteria:
         if not isinstance(ref, dict):
@@ -225,10 +297,22 @@ def _llm_judge_results(
         if not name:
             continue
         ev = ev_by_name.get(name, {})
+        passed, reasoning = (verdicts or {}).get(name, default)
         judgement = {"reasoning": reasoning, "evaluator_id": _ev_uuid(ev)}
         judgement["score" if ev.get("type") == "rating" else "match"] = _ev_value(ev, passed)
         judge_results[name] = judgement
     return judge_results
+
+
+def _case_verdict(
+    demo: Optional[Dict[str, Any]], verdicts: Dict[str, tuple]
+) -> tuple:
+    """The case's (passed, reasoning): it fails when any evaluator with its own
+    verdict fails, and says why with the first failing reasoning."""
+    if not verdicts:
+        return (demo["passed"], demo["reasoning"]) if demo else (True, FAKE_REASONING)
+    failed = [r for ok, r in verdicts.values() if not ok]
+    return (not failed, (failed or [r for _, r in verdicts.values()])[0])
 
 
 def _write_llm_model_dir(
@@ -236,6 +320,7 @@ def _write_llm_model_dir(
     test_cases: List[Dict[str, Any]],
     evaluators: List[Dict[str, Any]],
     model: str = "default",
+    system_prompt: Any = "",
 ) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
     ev_by_name = {ev.get("name"): ev for ev in evaluators if ev.get("name")}
@@ -248,6 +333,10 @@ def _write_llm_model_dir(
     latency, cost = (bm["latency_ms"], bm["cost"]) if bm else (FAKE_LATENCY_MS, FAKE_COST)
     results: List[Dict[str, Any]] = []
     ref_count: Dict[str, int] = {}
+    # Each evaluator's own verdicts, used for its pass rate once any case had a
+    # Quickstart verdict; otherwise every evaluator takes the run's pass rate.
+    ev_passes: Dict[str, List[bool]] = {}
+    own_verdicts = False
     for tc in test_cases:
         if not isinstance(tc, dict):
             continue
@@ -258,12 +347,19 @@ def _write_llm_model_dir(
         # A model at 100% passes every case, so its failing cases use the pass reply.
         if demo and not demo["passed"] and bm and bm["pass_rate"] >= 100 and demo.get("pass_reply"):
             demo = {"reply": demo["pass_reply"], "passed": True, "reasoning": demo["pass_reasoning"]}
-        judge_results = _llm_judge_results(criteria, ev_by_name, demo)
+        text = _user_text(tc)
+        reply = quickstart_reply(_DEMO, system_prompt, text)
+        names = [r.get("name") for r in criteria if isinstance(r, dict)]
+        verdicts = quickstart_verdicts(_DEMO, text, reply, names)
+        own_verdicts = own_verdicts or bool(verdicts)
+        judge_results = _llm_judge_results(criteria, ev_by_name, demo, verdicts)
+        case_passed, case_reasoning = _case_verdict(demo, verdicts)
         for name in judge_results:
             ref_count[name] = ref_count.get(name, 0) + 1
+            ev_passes.setdefault(name, []).append(verdicts.get(name, (case_passed,))[0])
 
         output: Dict[str, Any] = {
-            "response": demo["reply"] if demo else FAKE_RESPONSE,
+            "response": reply or (demo["reply"] if demo else FAKE_RESPONSE),
             "tool_calls": [],
             "cost": cost,
         }
@@ -280,8 +376,8 @@ def _write_llm_model_dir(
                 "test_case": tc,
                 "output": output,
                 "metrics": {
-                    "passed": demo["passed"] if demo else True,
-                    "reasoning": demo["reasoning"] if demo else FAKE_REASONING,
+                    "passed": case_passed,
+                    "reasoning": case_reasoning,
                     "judge_results": judge_results,
                 },
                 "latency_ms": latency,
@@ -300,7 +396,9 @@ def _write_llm_model_dir(
         name = ev.get("name")
         if not name:
             continue
-        criteria_agg[name] = _metrics_aggregate(ev, ref_count.get(name, n), pass_rate)
+        passes = ev_passes.get(name)
+        rate = 100.0 * sum(passes) / len(passes) if own_verdicts and passes else pass_rate
+        criteria_agg[name] = _metrics_aggregate(ev, ref_count.get(name, n), rate)
 
     with open(model_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump(
@@ -390,11 +488,12 @@ def _cmd_llm(opts: Dict[str, List[str]]) -> None:
     # `annotation_eval_runner` waits for this file before it reads a
     # results file that is still being appended to.
     _write_config_json(output_dir, evaluators)
+    system_prompt = config.get("system_prompt") if isinstance(config, dict) else ""
     safe_models: List[str] = []
     for model in models:
         safe = _safe_model(model) if model != "default" else "default"
         safe_models.append(safe)
-        _write_llm_model_dir(output_dir / safe, test_cases, evaluators, model)
+        _write_llm_model_dir(output_dir / safe, test_cases, evaluators, model, system_prompt)
 
     # Benchmark reads a leaderboard; a unit test ignores it. Harmless either way.
     if _many(opts, "-m", "--model", "--models"):
@@ -833,7 +932,12 @@ def _cmd_annotation_llm(opts: Dict[str, List[str]]) -> None:
         test_case = row.get("test_case") or {}
         criteria = (test_case.get("evaluation") or {}).get("criteria") or []
         demo = _demo_test(test_case)
-        judge_results = _llm_judge_results(criteria, ev_by_name, demo)
+        # The reply being judged is the row's own (a trace's reply, an item's).
+        reply = row["output"].get("response") if isinstance(row.get("output"), dict) else None
+        names = [r.get("name") for r in criteria if isinstance(r, dict)]
+        verdicts = quickstart_verdicts(_DEMO, _user_text(test_case), reply, names)
+        judge_results = _llm_judge_results(criteria, ev_by_name, demo, verdicts)
+        case_passed, case_reasoning = _case_verdict(demo, verdicts)
         results.append(
             {
                 "test_case_id": test_case.get("id"),
@@ -844,8 +948,8 @@ def _cmd_annotation_llm(opts: Dict[str, List[str]]) -> None:
                     "cost": FAKE_COST,
                 },
                 "metrics": {
-                    "passed": demo["passed"] if demo else True,
-                    "reasoning": demo["reasoning"] if demo else FAKE_REASONING,
+                    "passed": case_passed,
+                    "reasoning": case_reasoning,
                     "judge_results": judge_results,
                 },
                 "latency_ms": FAKE_LATENCY_MS,
@@ -913,10 +1017,7 @@ SUPPORTED_SUBCOMMANDS = frozenset(
 
 def main(argv: List[str]) -> int:
     global _DEMO
-    _DEMO = None
-    if os.environ.get("FAKE_AI_DEMO") == "1":
-        with open(Path(__file__).with_name("demo_replies.json"), encoding="utf-8") as f:
-            _DEMO = json.load(f)
+    _DEMO = load_demo()
     sub, opts = _parse_args(argv)
     eval_only = "--eval-only" in opts
 

@@ -14,6 +14,8 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+import db
+
 
 @pytest.fixture(scope="module")
 def app():
@@ -366,7 +368,8 @@ def test_presigned_url_requires_auth(client):
 
 
 def test_presigned_url_happy_path(client, monkeypatch):
-    h = _auth(client)["headers"]
+    auth = _auth(client)
+    h = auth["headers"]
     monkeypatch.setenv("S3_OUTPUT_BUCKET", "my-bucket")
     monkeypatch.delenv("OBJECT_STORAGE_MODE", raising=False)
     with patch(
@@ -381,7 +384,16 @@ def test_presigned_url_happy_path(client, monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert body["presigned_url"].startswith("https://")
-    assert body["s3_path"].startswith("s3://my-bucket/stt/media/")
+    org = db.get_personal_org_for_user(auth["user_uuid"])["uuid"]
+    assert body["s3_path"].startswith(f"s3://my-bucket/stt/media/{org}/")
+
+    # A workspace the caller is not a member of gets no upload link.
+    other = client.post(
+        "/presigned-url",
+        json={"task_type": "stt", "content_type": "audio/wav", "extension": "wav"},
+        headers={**h, "X-Org-UUID": "00000000-0000-4000-8000-000000000001"},
+    )
+    assert other.status_code == 404
 
 
 def test_presigned_url_tts_lands_under_tts_prefix(client, monkeypatch):
@@ -1303,6 +1315,7 @@ def test_datasets_items_flow(client):
 
 def test_stt_dataset_audio_required(client):
     auth = _auth(client)
+    auth["org_uuid"] = db.get_personal_org_for_user(auth["user_uuid"])["uuid"]
     h = auth["headers"]
     create = client.post(
         "/datasets",
@@ -1319,7 +1332,7 @@ def test_stt_dataset_audio_required(client):
     assert bad.status_code == 400
     good = client.post(
         f"/datasets/{d_uuid}/items",
-        json=[{"text": "with audio", "audio_path": "s3://b/k"}],
+        json=[{"text": "with audio", "audio_path": f"stt/media/{auth['org_uuid']}/k.wav"}],
         headers=h,
     )
     assert good.status_code == 201

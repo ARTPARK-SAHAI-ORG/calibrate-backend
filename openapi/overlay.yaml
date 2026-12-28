@@ -701,16 +701,16 @@ actions:
       x-speakeasy-name-override: upload_item
       x-speakeasy-mcp:
         name: upload-dataset-item
-        title: Upload STT dataset item
+        title: Upload dataset item
         scopes: [write]
         readOnlyHint: false
         destructiveHint: false
         idempotentHint: false
         openWorldHint: true
         description: |
-          Upload one WAV clip (at most 25 MB and 10 minutes) with its
-          ground-truth transcript and append it to an STT dataset in the
-          caller's org.
+          Append one item to a dataset in the caller's org. For an STT dataset,
+          send a WAV clip (at most 25 MB and 10 minutes) with its ground-truth
+          transcript. For a TTS dataset, send only the text.
   - target: $.paths['/organizations/current'].get
     update:
       x-speakeasy-group: organizations

@@ -1,6 +1,5 @@
 import logging
 import tempfile
-import uuid
 import wave
 from pathlib import Path as FilePath
 from typing import List, Literal, Optional
@@ -9,9 +8,11 @@ from fastapi import APIRouter, HTTPException, Depends, File, Form, Path, Query, 
 from pydantic import BaseModel, Field
 
 from auth_utils import get_current_org, get_org_jwt_or_api_key, OrgContext
+from dataset_utils import require_own_audio_paths
 from utils import (
     get_s3_client,
     get_s3_output_config,
+    media_key,
     presign_audio_path,
     upload_file_to_s3,
 )
@@ -61,7 +62,7 @@ class DatasetRenameRequest(BaseModel):
 class DatasetItemIn(BaseModel):
     audio_path: Optional[str] = Field(
         None,
-        description="Audio location as an `s3://bucket/key` URI. **Required for STT datasets. Must be omitted for TTS datasets**",
+        description="Audio location as an `s3://bucket/key` URI of a recording uploaded to this workspace. **Required for STT datasets. Must be omitted for TTS datasets**",
     )
     text: str = Field(
         description="For STT, the ground-truth transcript. For TTS, the text to synthesize"
@@ -71,7 +72,7 @@ class DatasetItemIn(BaseModel):
 class DatasetItemUpdate(BaseModel):
     audio_path: Optional[str] = Field(
         None,
-        description="New audio `s3://bucket/key` URI. Omit the field to leave audio unchanged. **STT requires a value, TTS forbids one**",
+        description="New audio `s3://bucket/key` URI of a recording uploaded to this workspace. Omit the field to leave audio unchanged. **STT requires a value, TTS forbids one**",
     )
     text: Optional[str] = Field(
         None, description="New item text. Omit to leave text unchanged"
@@ -334,6 +335,7 @@ def add_items(
         raise HTTPException(status_code=404, detail="Dataset not found")
 
     _validate_items_for_type(row["type"], items)
+    require_own_audio_paths([i.audio_path for i in items], ctx.org_uuid)
 
     return _append_items(
         dataset_id,
@@ -345,27 +347,37 @@ def add_items(
     "/{dataset_id}/items/upload",
     response_model=DatasetItemResponse,
     status_code=201,
-    summary="Upload STT dataset item",
+    summary="Upload dataset item",
     tags=["Public API"],
 )
-def upload_stt_item(
+def upload_item(
     dataset_id: str = Path(
-        description="The STT dataset to add the item to",
+        description="The dataset to add the item to",
         examples=["f47ac10b-58cc-4372-a567-0e02b2c3d479"],
     ),
-    audio: UploadFile = File(
-        description="WAV file of the spoken audio, at most 25 MB and 10 minutes long"
+    audio: Optional[UploadFile] = File(
+        None,
+        description="WAV file of the spoken audio, at most 25 MB and 10 minutes long. **Required for STT datasets. Must be omitted for TTS datasets**",
     ),
-    text: str = Form(description="Ground-truth transcript of the audio"),
+    text: str = Form(
+        description="For STT, the ground-truth transcript of the audio. For TTS, the text to synthesize"
+    ),
     ctx: OrgContext = Depends(get_org_jwt_or_api_key),
 ):
-    """Upload one audio clip with its transcript and append it to an STT dataset"""
+    """Add one item to a dataset: a WAV file with its transcript for STT, or only the text for TTS"""
     row = get_dataset(dataset_id, org_uuid=ctx.org_uuid)
     if not row:
         raise HTTPException(status_code=404, detail="Dataset not found")
-    if row["type"] != "stt":
+    if row["type"] == "tts":
+        if audio is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="TTS dataset items have only text. Send the item without an audio file",
+            )
+        return _append_items(dataset_id, [{"audio_path": None, "text": text.strip()}])[0]
+    if audio is None:
         raise HTTPException(
-            status_code=400, detail="Audio uploads are only accepted for STT datasets"
+            status_code=400, detail="STT dataset items need a WAV file in audio"
         )
 
     data = audio.file.read(MAX_UPLOAD_AUDIO_BYTES + 1)
@@ -377,7 +389,7 @@ def upload_stt_item(
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    s3_key = f"stt/media/{uuid.uuid4()}.wav"
+    s3_key = media_key("stt", ctx.org_uuid, "wav")
     with tempfile.TemporaryDirectory() as temp_dir:
         local_path = str(FilePath(temp_dir) / "audio.wav")
         with open(local_path, "wb") as f:
@@ -433,6 +445,7 @@ def update_item(
                 status_code=400,
                 detail="TTS dataset items must not include audio_path",
             )
+        require_own_audio_paths([request.audio_path], ctx.org_uuid)
 
     updated = update_dataset_item(
         item_uuid,

@@ -26,7 +26,11 @@ from pydantic import (
 )
 
 from db import (
+    BRANDING_KEY,
     DEFAULT_EVALUATORS_SEED,
+    LABELLING_JOBS_KEY,
+    ORG_SETTINGS_DEFAULTS,
+    get_organization,
     get_evaluator_by_slug,
     get_evaluator_version,
     get_job_by_share_token,
@@ -34,6 +38,7 @@ from db import (
     get_simulation_job_by_share_token,
     get_annotation_job_by_token,
     get_annotation_job_by_view_token,
+    mark_annotation_job_welcome_seen,
     get_annotation_task,
     get_org_by_invite_token,
     get_evaluator_ids_for_job,
@@ -70,7 +75,7 @@ from routers.traces import (
 from auth_utils import get_optional_user_id
 from routers.org_limits import daily_message_limit, effective_limits, record_limit_hit
 from shared_enums import DEFAULT_AGENT_INTERACTION_TYPE, EvaluatorType
-from testing.fake_calibrate_agent import FAKE_RESPONSE
+from testing.fake_calibrate_agent import FAKE_RESPONSE, load_demo, quickstart_reply
 from utils import (
     default_agent_llm_model,
     build_tool_configs,
@@ -91,6 +96,7 @@ from utils import (
     enrich_evaluator_runs_with_current_names,
     generate_presigned_download_url,
     get_s3_output_config,
+    org_logo_url,
     load_evaluator_metric_key_map,
     normalize_metrics,
     post_process_provider_results,
@@ -999,6 +1005,13 @@ def _build_annotation_job_payload(
     # sign TTS audio with a long TTL so playback doesn't die mid-session.
     presign_annotation_items_audio(items, task.get("type"))
     annotations = get_annotations_for_job(job["uuid"])
+    org = get_organization(task.get("org_uuid") or "")
+    org_settings = org["settings"] if org else ORG_SETTINGS_DEFAULTS
+    defaults = org_settings[LABELLING_JOBS_KEY]
+
+    def welcome(key: str) -> Any:
+        own = task["settings"][key]
+        return defaults[key] if own is None else own
 
     return {
         "job": {
@@ -1009,6 +1022,7 @@ def _build_annotation_job_payload(
             "comments_enabled": bool(job.get("comments_enabled", 1)),
             "show_rating_scores": bool(job.get("show_rating_scores", 1)),
             "reasoning_mode": job_reasoning_mode,
+            "welcome_seen_at": job.get("welcome_seen_at"),
         },
         "annotator": {
             "uuid": annotator["uuid"] if annotator else None,
@@ -1024,6 +1038,15 @@ def _build_annotation_job_payload(
         "items": items,
         "annotations": annotations,
         "read_only": read_only,
+        "branding": {
+            "logo_url": org_logo_url(org_settings),
+            "primary_colour": org_settings[BRANDING_KEY]["primary_colour"],
+        },
+        "welcome": {
+            "heading": welcome("welcome_heading"),
+            "description": welcome("welcome_description"),
+            "show_example_image": welcome("show_example_image"),
+        },
     }
 
 
@@ -1045,6 +1068,26 @@ def get_public_annotation_job(
     """Get everything you need to render an annotator's labelling job page"""
     job = _resolve_public_annotation_job(token)
     return _build_annotation_job_payload(job, read_only=False)
+
+
+class WelcomeSeenResponse(BaseModel):
+    welcome_seen_at: str = Field(
+        description="When the annotator first closed the welcome window",
+        examples=["2026-12-28 10:15:00"],
+    )
+
+
+@router.post(
+    "/annotation-jobs/{token}/welcome-seen",
+    summary="Mark welcome window seen",
+    response_model=WelcomeSeenResponse,
+)
+def mark_public_annotation_job_welcome_seen(
+    token: str = Path(description="Annotator token for the labelling job"),
+):
+    """Record that the annotator has seen the job's welcome window. Later calls keep the first date."""
+    job = _resolve_public_annotation_job(token)
+    return {"welcome_seen_at": mark_annotation_job_welcome_seen(job["uuid"])}
 
 
 class PublicAnnotationValue(BaseModel):
@@ -1246,13 +1289,17 @@ async def _agent_reply(chat: Dict[str, Any]) -> Dict[str, Any]:
     calls in the trace shape. `stopped_early` is true when it used every tool
     round it is allowed and was cut off before replying. `new_messages` is its
     turn as the next message of the conversation will need it."""
-    if env_bool("FAKE_AI_PROVIDERS", False):
-        return {
-            "response": FAKE_RESPONSE,
-            "tool_calls": [],
-            "new_messages": [{"role": "assistant", "content": FAKE_RESPONSE}],
-        }
     agent = chat["agent"]
+    if env_bool("FAKE_AI_PROVIDERS", False):
+        # With FAKE_AI_DEMO=1 the docs Quickstart's messages get its replies.
+        reply = quickstart_reply(
+            load_demo(), agent_system_prompt(agent.get("config")), chat["messages"][-1]["content"]
+        ) or FAKE_RESPONSE
+        return {
+            "response": reply,
+            "tool_calls": [],
+            "new_messages": [{"role": "assistant", "content": reply}],
+        }
     config = agent.get("config") or {}
     if "llm" in chat:  # set by _prepare_chat_reply for an agent built in Calibrate
         result = await agent_reply(messages=chat["messages"], **chat["llm"])

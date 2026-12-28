@@ -1,4 +1,4 @@
-"""API-key access to STT datasets: reading one and uploading an audio item."""
+"""API-key access to datasets: reading one and uploading an item."""
 
 from __future__ import annotations
 
@@ -65,6 +65,18 @@ def _dataset(client, h, dataset_type="stt"):
     return resp.json()["uuid"]
 
 
+def _new_upload(client, h) -> str:
+    """The stored path of a recording this workspace just uploaded through /presigned-url."""
+    with patch("main.generate_presigned_upload_url", return_value="https://signed.example/x"):
+        resp = client.post(
+            "/presigned-url",
+            json={"task_type": "stt", "content_type": "audio/wav", "extension": "wav"},
+            headers=h,
+        )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["s3_path"]
+
+
 def _wav(seconds: float, rate: int = 8000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -78,7 +90,7 @@ def _wav(seconds: float, rate: int = 8000) -> bytes:
 def _upload(client, headers, dataset_id, data, text="hello"):
     return client.post(
         f"/datasets/{dataset_id}/items/upload",
-        files={"audio": ("clip.wav", data, "audio/wav")},
+        files={"audio": ("clip.wav", data, "audio/wav")} if data is not None else None,
         data={"text": text},
         headers=headers,
     )
@@ -90,7 +102,7 @@ def test_api_key_uploads_item_and_reads_dataset(client, uploads):
     ds = _dataset(client, h)
     client.post(
         f"/datasets/{ds}/items",
-        json=[{"audio_path": "s3://test-bucket/stt/media/first.wav", "text": "first"}],
+        json=[{"audio_path": _new_upload(client, h), "text": "first"}],
         headers=h,
     )
     clip = _wav(2, rate=16000)
@@ -104,7 +116,8 @@ def test_api_key_uploads_item_and_reads_dataset(client, uploads):
     [(data, bucket, s3_key)] = uploads
     assert data == clip
     assert bucket == "test-bucket"
-    assert s3_key.startswith("stt/media/") and s3_key.endswith(".wav")
+    task, media, org, name = s3_key.split("/")
+    assert (task, media, len(org)) == ("stt", "media", 36) and name.endswith(".wav")
     assert item["audio_path"] == f"s3://test-bucket/{s3_key}"
 
     detail = client.get(f"/datasets/{ds}", headers=key)
@@ -143,12 +156,36 @@ def test_other_workspace_dataset_is_refused(client, uploads):
     assert client.get(f"/datasets/{missing}", headers=key).status_code == 404
 
 
-def test_tts_dataset_refuses_upload(client, uploads):
+def test_tts_upload_takes_only_text(client, uploads):
     h = _signup(client)
-    resp = _upload(client, _api_key(client, h), _dataset(client, h, "tts"), _wav(1))
-    assert resp.status_code == 400
-    assert "STT" in resp.json()["detail"]
+    key = _api_key(client, h)
+    ds = _dataset(client, h, "tts")
+
+    resp = _upload(client, key, ds, None, text=" Your appointment is on Monday ")
+
+    assert resp.status_code == 201, resp.text
+    assert (resp.json()["text"], resp.json()["audio_path"]) == ("Your appointment is on Monday", None)
     assert uploads == []
+    assert client.get(f"/datasets/{ds}", headers=key).json()["item_count"] == 1
+
+
+def test_tts_upload_with_a_file_is_refused(client, uploads):
+    h = _signup(client)
+    ds = _dataset(client, h, "tts")
+    resp = _upload(client, _api_key(client, h), ds, _wav(1))
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "TTS dataset items have only text. Send the item without an audio file"
+    assert uploads == []
+    assert client.get(f"/datasets/{ds}", headers=h).json()["item_count"] == 0
+
+
+def test_stt_upload_without_a_file_is_refused(client, uploads):
+    h = _signup(client)
+    ds = _dataset(client, h)
+    resp = _upload(client, _api_key(client, h), ds, None)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "STT dataset items need a WAV file in audio"
+    assert client.get(f"/datasets/{ds}", headers=h).json()["item_count"] == 0
 
 
 def test_text_is_trimmed_and_may_be_empty(client, uploads):
@@ -163,8 +200,8 @@ def test_text_is_trimmed_and_may_be_empty(client, uploads):
     bulk = client.post(
         f"/datasets/{ds}/items",
         json=[
-            {"audio_path": "s3://test-bucket/stt/media/a.wav", "text": " hi "},
-            {"audio_path": "s3://test-bucket/stt/media/b.wav", "text": "   "},
+            {"audio_path": _new_upload(client, h), "text": " hi "},
+            {"audio_path": _new_upload(client, h), "text": "   "},
         ],
         headers=h,
     )
@@ -223,3 +260,102 @@ def test_wav_with_zero_sample_rate_is_refused(tmp_path):
     path.write_bytes(bytes(data))
     with pytest.raises(ValueError):
         datasets_router._wav_duration_seconds(str(path))
+
+
+# ── Who uploaded an item's recording ─────────────────────────────────────────
+# Reading a dataset signs a download link for whatever path an item holds, so a
+# path another workspace uploaded must never get onto this workspace's items.
+
+
+def _add(client, h, ds, path):
+    return client.post(f"/datasets/{ds}/items", json=[{"audio_path": path, "text": "t"}], headers=h)
+
+
+def _refused(resp, path):
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == f"`{path}` is not a recording uploaded to this workspace"
+
+
+def _org_of(client, h) -> str:
+    path = _new_upload(client, h)
+    return path.split("/")[4]
+
+
+def test_own_new_upload_is_accepted_and_readable(client, uploads):
+    h = _signup(client)
+    ds = _dataset(client, h)
+    path = _new_upload(client, h)
+    bare_key = _new_upload(client, h).removeprefix("s3://test-bucket/")
+
+    for p in (path, bare_key):
+        assert _add(client, h, ds, p).status_code == 201
+
+    items = client.get(f"/datasets/{ds}", headers=h).json()["items"]
+    assert [i["audio_path"] for i in items] == [path, bare_key]
+
+
+def test_other_workspaces_upload_is_refused(client, uploads):
+    theirs = _new_upload(client, _signup(client))
+    h = _signup(client)
+    ds = _dataset(client, h)
+
+    _refused(_add(client, h, ds, theirs), theirs)
+    assert client.get(f"/datasets/{ds}", headers=h).json()["items"] == []
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "s3://other-bucket/stt/media/{org}/clip.wav",
+        "https://example.com/stt/media/{org}/clip.wav",
+        "http://169.254.169.254/latest/meta-data",
+        "s3://test-bucket/stt/media/{org}/../other/clip.wav",
+        "s3://test-bucket/stt/media/{org}/extra/clip.wav",
+        "s3://test-bucket/stt/media/clip.wav",
+        "s3://test-bucket/annotation-files/{org}/clip.wav",
+    ],
+)
+def test_paths_outside_the_workspace_folder_are_refused(client, uploads, shape):
+    h = _signup(client)
+    ds = _dataset(client, h)
+    path = shape.format(org=_org_of(client, h))
+
+    _refused(_add(client, h, ds, path), path)
+
+
+def test_path_stored_before_the_folder_existed_still_reads_but_cannot_be_sent(client, uploads):
+    """Items saved before uploads carried the workspace id hold `stt/media/<uuid>.wav`."""
+    h = _signup(client)
+    ds = _dataset(client, h)
+    old = f"s3://test-bucket/stt/media/{uuid.uuid4()}.wav"
+    import db
+
+    [item] = db.add_dataset_items(ds, [{"audio_path": old, "text": "old"}])
+
+    # Still read back.
+    assert client.get(f"/datasets/{ds}", headers=h).json()["items"][0]["audio_path"] == old
+
+    # An update that sends only text keeps the recording.
+    resp = client.patch(f"/datasets/{ds}/items/{item}", json={"text": "new"}, headers=h)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["audio_path"] == old
+
+    # Sending the older path itself is refused, even in its own workspace.
+    _refused(client.patch(f"/datasets/{ds}/items/{item}", json={"audio_path": old}, headers=h), old)
+    _refused(_add(client, h, _dataset(client, h), old), old)
+
+
+def test_update_refuses_other_workspaces_upload(client, uploads):
+    theirs = _new_upload(client, _signup(client))
+    h = _signup(client)
+    ds = _dataset(client, h)
+    mine = _new_upload(client, h)
+    item = _add(client, h, ds, mine).json()[0]["uuid"]
+
+    _refused(client.patch(f"/datasets/{ds}/items/{item}", json={"audio_path": theirs}, headers=h), theirs)
+    assert client.get(f"/datasets/{ds}", headers=h).json()["items"][0]["audio_path"] == mine
+
+    replacement = _new_upload(client, h)
+    resp = client.patch(f"/datasets/{ds}/items/{item}", json={"audio_path": replacement}, headers=h)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["audio_path"] == replacement

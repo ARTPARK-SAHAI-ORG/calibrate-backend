@@ -178,3 +178,30 @@ def test_has_agreement_human_evaluator_path(client):
     assert detail["has_agreement"] is True
     listed = client.get("/annotation-tasks", headers=h).json()["items"]
     assert next(t for t in listed if t["uuid"] == task)["has_agreement"] is True
+
+
+def test_task_settings_merge_per_key_and_null_follows_the_workspace(client):
+    h = _signup(client)
+    task = _create_task(client, h, _llm_ev(client, h))
+    url = f"/annotation-tasks/{task}"
+    unset = {"welcome_heading": None, "welcome_description": None, "show_example_image": None}
+    assert client.get(url, headers=h).json()["settings"] == unset
+
+    def put(settings):
+        return client.put(url, json={"settings": settings}, headers=h)
+
+    first = put({"welcome_heading": "Hi", "show_example_image": False})
+    assert first.status_code == 200, first.text
+    put({"welcome_description": "<p>Read</p>"})
+    assert put({"welcome_heading": None}).json()["settings"] == {
+        "welcome_heading": None,
+        "welcome_description": "<p>Read</p>",
+        "show_example_image": False,
+    }
+    assert client.get(url, headers=h).json()["settings"]["welcome_description"] == "<p>Read</p>"
+    listed = client.get("/annotation-tasks", headers=h).json()["items"]
+    assert next(t for t in listed if t["uuid"] == task)["settings"]["show_example_image"] is False
+
+    for bad in ({"colour": "red"}, {"welcome_heading": "x" * 201}, {"welcome_description": "x" * 20001}):
+        assert put(bad).status_code == 422, bad
+    assert client.put(url, json={}, headers=h).status_code == 400

@@ -26,7 +26,7 @@ PROVIDER_NAMES = {
 }
 REFUSED_KEY_ERROR = "{name} did not accept this key. Check that you copied the full API key."
 UNREADABLE_KEYS_ERROR = (
-    "Your saved provider keys cannot be read. Add them again in Workspace settings."
+    "Your saved provider keys cannot be read. Add them again under Your workspace → Bring your own keys (BYOK)."
 )
 
 

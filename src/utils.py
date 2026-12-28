@@ -26,6 +26,7 @@ from typing import (
     Union,
 )
 from urllib.parse import quote, urlparse
+from uuid import uuid4
 
 import boto3
 from botocore.config import Config
@@ -1030,6 +1031,14 @@ def presign_audio_path(
 ANNOTATION_AUDIO_URL_EXPIRY_SECONDS = 12 * 3600
 
 
+def org_logo_url(settings: Dict[str, Any]) -> Optional[str]:
+    """A download address for the workspace's logo, or None when it has none."""
+    path = settings["branding"]["logo_path"]
+    return path and generate_presigned_download_url(
+        path, expiration=ANNOTATION_AUDIO_URL_EXPIRY_SECONDS
+    )
+
+
 def messages_with_file(payload: Any) -> List[Dict[str, Any]]:
     """Every message of an annotation item that carries a `file`."""
     if not isinstance(payload, dict):
@@ -1050,6 +1059,34 @@ ITEM_FILES_FOLDER = "annotation-files/"
 def item_file_prefix(org_uuid: str) -> str:
     """Folder holding the files one workspace uploaded for its annotation items."""
     return f"{ITEM_FILES_FOLDER}{org_uuid}/"
+
+
+MEDIA_TASK_TYPES = ("stt", "tts", "agent")
+
+
+def media_key(task_type: str, org_uuid: str, extension: str) -> str:
+    """Storage key for a file a workspace uploads, under that workspace's folder."""
+    return f"{task_type}/media/{org_uuid}/{uuid4()}.{extension}"
+
+
+def is_own_media_path(audio_path: str, org_uuid: str) -> bool:
+    """True when the path is a `media_key` of this workspace in our own bucket.
+
+    Reads sign whatever is stored, so a path anywhere else would hand out a file
+    this workspace never uploaded."""
+    normalized = normalize_stored_audio_path(audio_path) or ""
+    if normalized.startswith(("http://", "https://")):
+        return False
+    bucket, key = resolve_stored_audio_bucket_and_key(normalized)
+    parts = key.split("/")
+    return (
+        bucket == get_s3_output_config()
+        and len(parts) == 4
+        and parts[0] in MEDIA_TASK_TYPES
+        and parts[1] == "media"
+        and parts[2] == org_uuid
+        and parts[3] not in ("", ".", "..")
+    )
 
 
 def claim_item_files(payload: Dict[str, Any], org_uuid: str) -> None:

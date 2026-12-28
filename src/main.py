@@ -1,6 +1,5 @@
 import os
 import copy
-import uuid
 import asyncio
 import logging
 from typing import Literal, List, Optional, Dict, Any, Tuple
@@ -51,8 +50,8 @@ from db import (
 from auth_utils import (
     API_KEY_PREFIX,
     resolve_api_key,
-    get_current_user_id,
     get_current_org,
+    OrgContext,
     decode_token,
 )
 from routers.auth import router as auth_router
@@ -80,6 +79,7 @@ from routers.api_keys import router as api_keys_router
 from routers.traces import router as traces_router
 from routers.provider_keys import router as provider_keys_router
 from routers.admin import router as admin_router
+from routers.users import router as users_router
 from utils import (
     LOCAL_ARTIFACTS_URL_PREFIX,
     env_bool,
@@ -87,6 +87,7 @@ from utils import (
     get_local_artifact_path,
     get_s3_output_config,
     is_local_object_storage,
+    media_key,
     PRESIGNED_URL_EXPIRY_SECONDS,
 )
 from job_recovery import recover_pending_jobs
@@ -470,7 +471,7 @@ def _build_public_openapi() -> Dict[str, Any]:
             "type": "apiKey",
             "in": "header",
             "name": "X-API-Key",
-            "description": "Workspace API key. Create one under Workspace settings → API keys.",
+            "description": "Workspace API key. Create one under Your workspace → API keys.",
         }
     }
 
@@ -551,6 +552,7 @@ app.include_router(api_keys_router)
 app.include_router(traces_router)
 app.include_router(provider_keys_router)
 app.include_router(admin_router)
+app.include_router(users_router)
 # Public (no-auth) sharing endpoints — must be registered without any auth dependency
 app.include_router(public_router)
 
@@ -615,14 +617,14 @@ async def local_artifact(artifact_path: str, request: Request):
 @app.post("/presigned-url", response_model=PresignedURLResponse)
 def get_presigned_url(
     request: PresignedURLRequest,
-    user_id: str = Depends(get_current_user_id),
+    ctx: OrgContext = Depends(get_current_org),
 ):
     """
     Generate a presigned URL for uploading files to S3.
 
     Requires a valid JWT.
 
-    The file will be stored at: bucket/task_type/media/UUID.extension
+    The file will be stored at: bucket/task_type/media/ORG_UUID/UUID.extension
 
     Args:
         request: Contains task_type (stt, tts, agent) and file_extension
@@ -651,11 +653,8 @@ def get_presigned_url(
     except ValueError as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    # Generate UUID for unique file name
-    file_uuid = str(uuid.uuid4())
-
-    # Construct S3 key: task_type/media/UUID.extension (no prefix)
-    s3_key = f"{request.task_type}/media/{file_uuid}.{file_extension}"
+    # The workspace folder is how dataset items know this workspace uploaded it.
+    s3_key = media_key(request.task_type, ctx.org_uuid, file_extension)
 
     # Generate presigned URL (expires in 1 hour)
     expiration = PRESIGNED_URL_EXPIRY_SECONDS  # 1 hour in seconds

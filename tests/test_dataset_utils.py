@@ -104,12 +104,46 @@ def test_resolve_dataset_inputs_inline_stt_creates_new(user):
         user_id=user["user_id"],
         expected_type="stt",
         texts=["a", "b"],
-        audio_paths=["s3://b/1", "s3://b/2"],
+        audio_paths=[f"stt/media/{user['org_uuid']}/1.wav", f"stt/media/{user['org_uuid']}/2.wav"],
         dataset_name="brand-new-stt",
     )
     assert resolved.dataset_id is not None
     assert resolved.item_ids and len(resolved.item_ids) == 2
     assert db.get_dataset(resolved.dataset_id, user["org_uuid"])["type"] == "stt"
+
+
+def test_resolve_dataset_inputs_inline_stt_refuses_other_workspaces_audio(user):
+    """Saving an inline run as a dataset makes items, so the same check applies."""
+    theirs = f"s3://test-bucket/stt/media/{uuid.uuid4()}/1.wav"
+    with pytest.raises(HTTPException) as ex:
+        resolve_dataset_inputs(
+            dataset_id=None,
+            org_uuid=user["org_uuid"],
+            user_id=user["user_id"],
+            expected_type="stt",
+            texts=["a"],
+            audio_paths=[theirs],
+            dataset_name="not-made",
+        )
+    assert ex.value.status_code == 400
+    assert ex.value.detail == f"`{theirs}` is not a recording uploaded to this workspace"
+    assert all(d["name"] != "not-made" for d in db.get_all_datasets(user["org_uuid"]))
+
+
+def test_resolve_dataset_inputs_inline_stt_without_a_name_refuses_other_workspaces_audio(user):
+    """A run on inline audio is read and signed by the server, so it is checked too."""
+    theirs = f"s3://test-bucket/stt/media/{uuid.uuid4()}/1.wav"
+    with pytest.raises(HTTPException) as ex:
+        resolve_dataset_inputs(
+            dataset_id=None,
+            org_uuid=user["org_uuid"],
+            user_id=user["user_id"],
+            expected_type="stt",
+            texts=["a"],
+            audio_paths=[theirs],
+        )
+    assert ex.value.status_code == 400
+    assert ex.value.detail == f"`{theirs}` is not a recording uploaded to this workspace"
 
 
 def test_resolve_dataset_inputs_inline_tts_creates_new(user):
