@@ -1,4 +1,4 @@
-"""API-key access to STT datasets: reading one and uploading an audio item."""
+"""API-key access to datasets: reading one and uploading an item."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def _wav(seconds: float, rate: int = 8000) -> bytes:
 def _upload(client, headers, dataset_id, data, text="hello"):
     return client.post(
         f"/datasets/{dataset_id}/items/upload",
-        files={"audio": ("clip.wav", data, "audio/wav")},
+        files={"audio": ("clip.wav", data, "audio/wav")} if data is not None else None,
         data={"text": text},
         headers=headers,
     )
@@ -143,12 +143,36 @@ def test_other_workspace_dataset_is_refused(client, uploads):
     assert client.get(f"/datasets/{missing}", headers=key).status_code == 404
 
 
-def test_tts_dataset_refuses_upload(client, uploads):
+def test_tts_upload_takes_only_text(client, uploads):
     h = _signup(client)
-    resp = _upload(client, _api_key(client, h), _dataset(client, h, "tts"), _wav(1))
-    assert resp.status_code == 400
-    assert "STT" in resp.json()["detail"]
+    key = _api_key(client, h)
+    ds = _dataset(client, h, "tts")
+
+    resp = _upload(client, key, ds, None, text=" Your appointment is on Monday ")
+
+    assert resp.status_code == 201, resp.text
+    assert (resp.json()["text"], resp.json()["audio_path"]) == ("Your appointment is on Monday", None)
     assert uploads == []
+    assert client.get(f"/datasets/{ds}", headers=key).json()["item_count"] == 1
+
+
+def test_tts_upload_with_a_file_is_refused(client, uploads):
+    h = _signup(client)
+    ds = _dataset(client, h, "tts")
+    resp = _upload(client, _api_key(client, h), ds, _wav(1))
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "TTS dataset items have only text. Send the item without an audio file"
+    assert uploads == []
+    assert client.get(f"/datasets/{ds}", headers=h).json()["item_count"] == 0
+
+
+def test_stt_upload_without_a_file_is_refused(client, uploads):
+    h = _signup(client)
+    ds = _dataset(client, h)
+    resp = _upload(client, _api_key(client, h), ds, None)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "STT dataset items need a WAV file in audio"
+    assert client.get(f"/datasets/{ds}", headers=h).json()["item_count"] == 0
 
 
 def test_text_is_trimmed_and_may_be_empty(client, uploads):
