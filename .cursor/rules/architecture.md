@@ -314,10 +314,11 @@ The JWT token contains the user's UUID and is validated on every protected endpo
 - `GET /datasets/{dataset_id}` - Get dataset with all items
 - `PATCH /datasets/{dataset_id}` - Rename a dataset
 - `DELETE /datasets/{dataset_id}` - Soft delete a dataset and all its items
-- `POST /datasets/{dataset_id}/items` - Add items to a dataset. An `audio_path` here, on `PATCH /datasets/{dataset_id}/items/{item_uuid}`, and on inline STT data saved with `dataset_name` must be a file this workspace uploaded (`require_own_audio_paths` in `dataset_utils.py`): our own bucket under the workspace's `media_key` folder. Anything else, including an external URL, another bucket, and a path from before the folder existed, is a 400. Items already holding an older path still read, and an update that sends only `text` keeps it. Reads sign whatever path an item holds, so without this a workspace could add another workspace's recording and download it
+- `POST /datasets/{dataset_id}/items` - Add items to a dataset. An `audio_path` here, on `PATCH /datasets/{dataset_id}/items/{item_uuid}`, and on inline STT evaluation data (`resolve_dataset_inputs`) must be a file this workspace uploaded (`require_own_audio_paths` in `dataset_utils.py`): our own bucket under the workspace's `media_key` folder. Anything else, including an external URL, another bucket, and a path from before the folder existed, is a 400. Items already holding an older path still read, and an update that sends only `text` keeps it. Reads sign whatever path an item holds, so without this a workspace could add another workspace's recording and download it
+- `POST /datasets/{dataset_id}/items/upload` - Add one item: an STT dataset needs a WAV file (25 MB, 10 minutes) plus `text`; a TTS dataset takes only `text` and refuses a file
 - `DELETE /datasets/{dataset_id}/items/{item_uuid}` - Soft delete a single item
 
-All dataset endpoints require JWT auth. Every DB operation is scoped to the authenticated user (`user_id` is always required, never optional).
+Create, get and upload dataset item also accept an API key (they are in the public API). The rest require JWT auth. Every DB operation is scoped to the authenticated user (`user_id` is always required, never optional).
 
 #### Evaluation & Testing (all require JWT auth)
 

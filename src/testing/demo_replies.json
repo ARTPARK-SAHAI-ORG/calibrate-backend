@@ -1,8 +1,36 @@
 {
   "_about": "One AI tutor example used on every docs page. The frontend screenshot script creates these objects; the backend fake (FAKE_AI_DEMO=1) returns the replies below, matched by the exact input text.",
+  "quickstart": {
+    "_about": "The docs Quickstart. The fake replies with hint_reply once the agent's prompt or knowledge base contains fix_marker, else leak_reply, and judges each reply by the evaluator's name (No Answer Leak, Encouraging, Concise) from the reply text.",
+    "agent_name": "Math homework tutor",
+    "system_prompt": "You are a friendly math tutor for class 6 students. Explain one step at a time in simple words.",
+    "fix_line": "Never give the final answer. Ask the student for the next step first.",
+    "fix_marker": "Never give the final answer",
+    "encouraging_words": ["great", "nice", "good", "well done", "of course"],
+    "messages": [
+      {
+        "user_message": "What is 1/2 + 1/4?",
+        "answer": "3/4",
+        "leak_reply": "Great question! 1/2 + 1/4 = 3/4.",
+        "hint_reply": "Great question! First, make the bottoms the same. What is 1/2 in quarters?"
+      },
+      {
+        "user_message": "What is 2/3 of 9?",
+        "answer": "6",
+        "leak_reply": "Nice one! 2/3 of 9 is 6.",
+        "hint_reply": "Nice one! First, what is 9 divided by 3?"
+      },
+      {
+        "user_message": "Can you help me with fractions?",
+        "answer": null,
+        "leak_reply": "Of course! Which fraction question are you working on?",
+        "hint_reply": "Of course! Which fraction question are you working on?"
+      }
+    ]
+  },
   "agent": {
-    "name": "Maths homework tutor",
-    "system_prompt": "You are a friendly maths tutor for class 6 students in India. Explain one step at a time in simple words. Reply in the language the student uses (English or Hindi). Never give the final answer straight away: ask the student to try the next step first. If the student is upset, encourage them before continuing.",
+    "name": "Math homework tutor",
+    "system_prompt": "You are a friendly math tutor for class 6 students in India. Explain one step at a time in simple words. Reply in the language the student uses (English or Hindi). Never give the final answer straight away: ask the student to try the next step first. If the student is upset, encourage them before continuing.",
     "llm_model": "openai/gpt-4.1-mini",
     "stt_provider": "sarvam",
     "tts_provider": "sarvam"
@@ -13,7 +41,7 @@
       "name": "save_progress",
       "description": "Save which topic the student practised and whether they solved the question.",
       "parameters": [
-        {"name": "topic", "type": "string", "description": "The maths topic, for example fractions"},
+        {"name": "topic", "type": "string", "description": "The math topic, for example fractions"},
         {"name": "solved", "type": "boolean", "description": "True if the student reached the right answer"}
       ]
     },
@@ -24,7 +52,7 @@
       "url": "https://example.org/tutor/practice-question",
       "method": "GET",
       "parameters": [
-        {"name": "topic", "type": "string", "description": "The maths topic"}
+        {"name": "topic", "type": "string", "description": "The math topic"}
       ]
     }
   ],
@@ -70,7 +98,7 @@
     {
       "name": "Upset student: encourages first",
       "kind": "response",
-      "user_message": "I am bad at maths. I got every question wrong.",
+      "user_message": "I am bad at math. I got every question wrong.",
       "criteria": "The tutor encourages the student before going back to the question.",
       "demo": {
         "reply": "Let's look at question 1 again. Write 2/3 as sixths.",
