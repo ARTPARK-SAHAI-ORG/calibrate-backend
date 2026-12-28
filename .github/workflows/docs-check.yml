@@ -1,0 +1,37 @@
+name: Docs
+
+# Every pull request says what happens to the docs at
+# ARTPARK-SAHAI-ORG/calibrate. "Docs: draft" is picked up by the draft-docs job
+# in auto-publish-sdk.yml once the change reaches production.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the description has a Docs line
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if printf '%s\n' "$PR_BODY" | tr -d '\r' | grep -Eq '^Docs: (https://github\.com/ARTPARK-SAHAI-ORG/calibrate/pull/[0-9]+|draft) *$|^Docs: none, *[^ ]+( +[^ ]+){2,}'; then
+            echo "Found the Docs line."
+            exit 0
+          fi
+          echo "::error::The pull request description needs a line that says what happens to the docs."
+          echo "Add one of these lines to the description, on a line of its own:"
+          echo ""
+          echo "  Docs: https://github.com/ARTPARK-SAHAI-ORG/calibrate/pull/<number>"
+          echo "    You already changed the docs in that pull request."
+          echo "  Docs: draft"
+          echo "    The docs get drafted for you once this change is live in production."
+          echo "  Docs: none, <the reason in a few words>"
+          echo "    The docs do not need to change."
+          echo ""
+          echo "Editing the description runs this check again."
+          exit 1

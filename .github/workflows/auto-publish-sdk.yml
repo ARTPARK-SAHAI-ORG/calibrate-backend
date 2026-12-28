@@ -98,3 +98,53 @@ jobs:
             -f event_type=sync-api-spec \
             -f "client_payload[version]=${{ needs.version.outputs.version }}"
           echo "Triggered sync-api-spec on dalmia/calibrate-skills"
+
+  # Asks ARTPARK-SAHAI-ORG/calibrate to draft docs for every pull request in
+  # this release whose description has the line "Docs: draft" (see
+  # docs-check.yml). Not tied to the publish gate: a backend change is live as
+  # soon as the deploy succeeds. Same token as sync-docs.
+  draft-docs:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.repository == 'ARTPARK-SAHAI-ORG/calibrate-backend'
+    runs-on: ubuntu-latest
+    environment: Production
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Ask for docs drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCS_TOKEN: ${{ secrets.DOCS_SYNC_REPO_TOKEN }}
+          REPO: ${{ github.repository }}
+          # Deploy to Production runs on a published release, so this is the
+          # release tag, such as v0.0.181.
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*$ ]] || { echo "::error::Not a release tag: $TAG"; exit 1; }
+
+          # Compare with the last tag that reached production: a release whose
+          # deploy failed ships with the next one that succeeds.
+          PREV=$(gh run list -R "$REPO" -w "Deploy to Production" --status success -L 100 \
+                   --json headBranch --jq '.[].headBranch' \
+                 | grep -E '^v[0-9]+(\.[0-9]+)*$' | sort -uV \
+                 | awk -v t="$TAG" '$0 == t { print p; exit } { p = $0 }')
+          [ -n "$PREV" ] || { echo "::error::No successful production deploy before $TAG"; exit 1; }
+          echo "Pull requests from $PREV to $TAG"
+
+          for SHA in $(gh api "repos/$REPO/compare/$PREV...$TAG" --paginate --jq '.commits[].sha'); do
+            gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[].number'
+          done | sort -un | while read -r N; do
+            PR=$(gh pr view "$N" -R "$REPO" --json title,body,url)
+            if ! jq -r '.body // ""' <<< "$PR" | tr -d '\r' | grep -Eq '^Docs: draft *$'; then
+              echo "#$N: no draft asked for"
+              continue
+            fi
+            jq --arg repo "$REPO" --argjson pr "$N" --arg release "$TAG" \
+              '{event_type: "docs-draft", client_payload: {repo: $repo, pr: $pr, title: .title, url: .url, release: $release}}' <<< "$PR" \
+              | GH_TOKEN="$DOCS_TOKEN" gh api repos/ARTPARK-SAHAI-ORG/calibrate/dispatches --input -
+            echo "#$N: asked for a docs draft"
+          done
