@@ -6,6 +6,17 @@ from typing import Dict, List, Optional
 from fastapi import HTTPException
 
 from db import get_dataset, get_dataset_items, create_dataset, add_dataset_items
+from utils import is_own_media_path
+
+
+def require_own_audio_paths(audio_paths: List[Optional[str]], org_uuid: str) -> None:
+    """Refuse, with a 400, an audio path outside this workspace's upload folder."""
+    for path in audio_paths:
+        if path and not is_own_media_path(path, org_uuid):
+            raise HTTPException(
+                status_code=400,
+                detail=f"`{path}` is not a recording uploaded to this workspace",
+            )
 
 
 @dataclass
@@ -84,6 +95,8 @@ def resolve_dataset_inputs(
     resolved_dataset_id: Optional[str] = None
     resolved_item_ids: Optional[List[str]] = None
     if dataset_name:
+        if expected_type == "stt":
+            require_own_audio_paths(resolved_audio, org_uuid)
         resolved_dataset_id = create_dataset(
             name=dataset_name,
             dataset_type=expected_type,
