@@ -122,10 +122,14 @@ AnnotationEvalStatus = Literal["queued", "in_progress", "completed", "failed"]
 _EXAMPLE_ID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
 
 
+_JOB_SETTING_KEYS = ("comments_enabled", "show_rating_scores", "reasoning_mode")
+
+
 def _labelling_job_defaults(org_uuid: str) -> Dict[str, Any]:
     """What this workspace's new labelling jobs use for each setting not given,
     as `create_annotation_job` arguments."""
-    return dict(get_organization(org_uuid)["settings"][LABELLING_JOBS_KEY])
+    section = get_organization(org_uuid)["settings"][LABELLING_JOBS_KEY]
+    return {key: section[key] for key in _JOB_SETTING_KEYS}
 
 
 # Task type gloss, shared by the create and response models so both render identically.
@@ -479,6 +483,13 @@ from auth_utils import get_current_org, get_org_jwt_or_api_key, OrgContext
 from org_scope import ensure_owned_evaluator
 from routers.api_keys import _to_utc_iso
 from routers.org_limits import enforce_max_rows_per_eval
+from routers.organizations import (
+    MAX_WELCOME_DESCRIPTION_CHARS,
+    MAX_WELCOME_HEADING_CHARS,
+    SHOW_EXAMPLE_IMAGE_DESCRIPTION,
+    WELCOME_DESCRIPTION_DESCRIPTION,
+    WELCOME_HEADING_DESCRIPTION,
+)
 from routers.traces import (
     MAX_CONVERT_TRACES,
     MAX_METADATA_ENTRIES,
@@ -651,12 +662,50 @@ class AnnotationTaskCreate(BaseModel):
     )
 
 
+_FOLLOW_WORKSPACE = "`null` follows the workspace's `labelling_jobs` setting"
+
+
+class AnnotationTaskSettings(BaseModel):
+    welcome_heading: Optional[str] = Field(
+        description=f"{WELCOME_HEADING_DESCRIPTION}. {_FOLLOW_WORKSPACE}"
+    )
+    welcome_description: Optional[str] = Field(
+        description=f"{WELCOME_DESCRIPTION_DESCRIPTION}. {_FOLLOW_WORKSPACE}"
+    )
+    show_example_image: Optional[bool] = Field(
+        description=f"{SHOW_EXAMPLE_IMAGE_DESCRIPTION}. {_FOLLOW_WORKSPACE}"
+    )
+
+
+class AnnotationTaskSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    welcome_heading: Optional[str] = Field(
+        None,
+        max_length=MAX_WELCOME_HEADING_CHARS,
+        description=f"{WELCOME_HEADING_DESCRIPTION}. Send `null` to follow the workspace. Omit to leave it as it is",
+    )
+    welcome_description: Optional[str] = Field(
+        None,
+        max_length=MAX_WELCOME_DESCRIPTION_CHARS,
+        description=f"{WELCOME_DESCRIPTION_DESCRIPTION}. Send `null` to follow the workspace. Omit to leave it as it is",
+    )
+    show_example_image: Optional[bool] = Field(
+        None,
+        description=f"{SHOW_EXAMPLE_IMAGE_DESCRIPTION}. Send `null` to follow the workspace. Omit to leave it as it is",
+    )
+
+
 class AnnotationTaskUpdate(BaseModel):
     name: Optional[str] = Field(
         None, description="New task name, unique within your workspace. Omit to leave unchanged"
     )
     description: Optional[str] = Field(
         None, description="New task description. Omit to leave unchanged"
+    )
+    settings: Optional[AnnotationTaskSettingsUpdate] = Field(
+        None,
+        description="How this task's labelling job pages differ from the workspace's. Omit to leave every setting as it is",
     )
 
 
@@ -670,6 +719,9 @@ class AnnotationTaskResponse(BaseModel):
     name: str = Field(description="Name of the task")
     type: AnnotationTaskTypeLiteral = Field(description=_TASK_TYPE_DESCRIPTION)
     description: Optional[str] = Field(None, description="The task's description")
+    settings: AnnotationTaskSettings = Field(
+        description="How this task's labelling job pages differ from the workspace's"
+    )
     created_at: str = Field(description="When the task was created (ISO 8601 UTC)")
     updated_at: str = Field(description="When the task was last updated (ISO 8601 UTC)")
     evaluators: List[Dict[str, Any]] = Field(
@@ -888,6 +940,9 @@ def update_annotation_task_endpoint(
             task_uuid=task_uuid,
             name=payload.name,
             description=payload.description,
+            settings=None
+            if payload.settings is None
+            else payload.settings.model_dump(exclude_unset=True),
         )
     if not updated:
         raise HTTPException(status_code=400, detail="No fields to update")

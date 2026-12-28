@@ -632,6 +632,47 @@ def _labelling_job(client, payloads, evaluator_types):
     return token, item_uuids, evaluator_uuids
 
 
+def test_labelling_job_carries_the_workspace_branding_and_welcome(client):
+    import db as db_mod
+
+    token, _, _ = _labelling_job(client, [_TEXT_PAYLOAD], ["llm"])
+    job = db_mod.get_annotation_job_by_token(token)
+    task = db_mod.get_annotation_task(job["task_id"])
+    org_uuid = task["org_uuid"]
+
+    body = client.get(f"/public/annotation-jobs/{token}").json()
+    assert body["branding"] == {"logo_url": None, "primary_colour": None}
+    assert body["welcome"] == {"heading": None, "description": None, "show_example_image": True}
+
+    db_mod.update_organization(
+        org_uuid,
+        settings={
+            "labelling_jobs": {"welcome_heading": "Workspace", "welcome_description": "<p>W</p>"},
+            "branding": {"primary_colour": "#112233", "logo_path": "org-logos/o/l.png"},
+        },
+    )
+    db_mod.update_annotation_task(
+        task["uuid"], settings={"welcome_heading": "Task", "show_example_image": False}
+    )
+    with patch(
+        "utils.generate_presigned_download_url",
+        side_effect=lambda key, **_: f"https://signed/{key}",
+    ):
+        body = client.get(f"/public/annotation-jobs/{token}").json()
+    assert body["branding"] == {
+        "logo_url": "https://signed/org-logos/o/l.png",
+        "primary_colour": "#112233",
+    }
+    assert body["welcome"] == {
+        "heading": "Task",
+        "description": "<p>W</p>",
+        "show_example_image": False,
+    }
+
+    db_mod.update_annotation_task(task["uuid"], settings={"welcome_heading": None})
+    assert client.get(f"/public/annotation-jobs/{token}").json()["welcome"]["heading"] == "Workspace"
+
+
 def _save(client, token, item_uuid, evaluator_uuid):
     resp = client.post(
         f"/public/annotation-jobs/{token}/annotations",
