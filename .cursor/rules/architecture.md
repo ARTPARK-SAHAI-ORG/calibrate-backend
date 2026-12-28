@@ -314,7 +314,7 @@ The JWT token contains the user's UUID and is validated on every protected endpo
 - `GET /datasets/{dataset_id}` - Get dataset with all items
 - `PATCH /datasets/{dataset_id}` - Rename a dataset
 - `DELETE /datasets/{dataset_id}` - Soft delete a dataset and all its items
-- `POST /datasets/{dataset_id}/items` - Add items to a dataset
+- `POST /datasets/{dataset_id}/items` - Add items to a dataset. An `audio_path` here, on `PATCH /datasets/{dataset_id}/items/{item_uuid}`, and on inline STT evaluation data (`resolve_dataset_inputs`) must be a file this workspace uploaded (`require_own_audio_paths` in `dataset_utils.py`): our own bucket under the workspace's `media_key` folder. Anything else, including an external URL, another bucket, and a path from before the folder existed, is a 400. Items already holding an older path still read, and an update that sends only `text` keeps it. Reads sign whatever path an item holds, so without this a workspace could add another workspace's recording and download it
 - `POST /datasets/{dataset_id}/items/upload` - Add one item: an STT dataset needs a WAV file (25 MB, 10 minutes) plus `text`; a TTS dataset takes only `text` and refuses a file
 - `DELETE /datasets/{dataset_id}/items/{item_uuid}` - Soft delete a single item
 
@@ -372,7 +372,7 @@ FastAPI's default docs routes are disabled (`docs_url=None`, `redoc_url=None`, `
 #### Utilities
 
 - `GET /` or `HEAD /` - Health check (HEAD supported for uptime monitors)
-- `POST /presigned-url` - Generate S3 presigned URL for uploads (**JWT required** — `get_current_user_id`)
+- `POST /presigned-url` - Generate S3 presigned URL for uploads (**JWT required** — `get_current_org`). The key is `<task_type>/media/<org_uuid>/<uuid>.<ext>` (`media_key` in `utils.py`); the workspace folder is how dataset items know the workspace uploaded the file
 - `POST /annotation-tasks/{uuid}/files` - Upload one image, video or voice note (multipart, max 25 MB) to show inside a message of an item. JWT or API key. Returns the `file` object to put on the message
 - `GET` or `HEAD /provider-status` - Return the latest cached status for all configured providers. `src/provider_status.py` owns the monitor, cache, `calibrate status` subprocess, and parser for both final-object JSON and newline-delimited progress/result events. A lifespan background task runs the monitor every `PROVIDER_STATUS_REFRESH_INTERVAL_SECONDS` seconds (default 300), with a per-check timeout from `PROVIDER_STATUS_CHECK_TIMEOUT_SECONDS` (default 120). By default the endpoint returns immediately from cache: 200 if cached providers all pass, 503 with failed provider details if one or more providers failed, and 503 if the cache is missing/stale (`PROVIDER_STATUS_CACHE_MAX_AGE_SECONDS`, default 900). This keeps uptime monitors from hitting nginx/proxy request timeouts while still allowing provider failures to trip the monitor. **`GET ?refresh=true`** bypasses the cache and runs `calibrate-agent status` synchronously (up to the check timeout), updates the cache, and sets `"refreshed": true` on the response; `HEAD` ignores the flag.
 
