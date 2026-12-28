@@ -99,26 +99,26 @@ jobs:
             -f "client_payload[version]=${{ needs.version.outputs.version }}"
           echo "Triggered sync-api-spec on dalmia/calibrate-skills"
 
-  # Asks ARTPARK-SAHAI-ORG/calibrate to draft docs for every pull request in
-  # this release whose description has the line "Docs: draft" (see
-  # docs-check.yml). Not tied to the publish gate: a backend change is live as
-  # soon as the deploy succeeds. Same token as sync-docs.
-  draft-docs:
+  # Finds every pull request in this release whose description links a docs
+  # pull request with a "Docs:" line (see docs-check.yml). Not tied to the
+  # publish gate: a backend change is live as soon as the deploy succeeds.
+  find-docs:
     if: >-
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.repository == 'ARTPARK-SAHAI-ORG/calibrate-backend'
     runs-on: ubuntu-latest
-    environment: Production
     permissions:
       actions: read
       contents: read
       pull-requests: read
+    outputs:
+      docs: ${{ steps.find.outputs.docs }}
     steps:
-      - name: Ask for docs drafts
+      - name: Find the linked docs pull requests
+        id: find
         env:
           GH_TOKEN: ${{ github.token }}
-          DOCS_TOKEN: ${{ secrets.DOCS_SYNC_REPO_TOKEN }}
           REPO: ${{ github.repository }}
           # Deploy to Production runs on a published release, so this is the
           # release tag, such as v0.0.181.
@@ -135,16 +135,29 @@ jobs:
           [ -n "$PREV" ] || { echo "::error::No successful production deploy before $TAG"; exit 1; }
           echo "Pull requests from $PREV to $TAG"
 
-          for SHA in $(gh api "repos/$REPO/compare/$PREV...$TAG" --paginate --jq '.commits[].sha'); do
+          DOCS=$(for SHA in $(gh api "repos/$REPO/compare/$PREV...$TAG" --paginate --jq '.commits[].sha'); do
             gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[].number'
           done | sort -un | while read -r N; do
-            PR=$(gh pr view "$N" -R "$REPO" --json title,body,url)
-            if ! jq -r '.body // ""' <<< "$PR" | tr -d '\r' | grep -Eq '^Docs: draft *$'; then
-              echo "#$N: no draft asked for"
-              continue
-            fi
-            jq --arg repo "$REPO" --argjson pr "$N" --arg release "$TAG" \
-              '{event_type: "docs-draft", client_payload: {repo: $repo, pr: $pr, title: .title, url: .url, release: $release}}' <<< "$PR" \
-              | GH_TOKEN="$DOCS_TOKEN" gh api repos/ARTPARK-SAHAI-ORG/calibrate/dispatches --input -
-            echo "#$N: asked for a docs draft"
-          done
+            PR=$(gh pr view "$N" -R "$REPO" --json body,url)
+            jq -r '.body // ""' <<< "$PR" | tr -d '\r' \
+              | sed -nE 's#^Docs: https://github\.com/ARTPARK-SAHAI-ORG/calibrate/pull/([0-9]+) *$#\1#p' \
+              | jq -c --arg url "$(jq -r .url <<< "$PR")" '{docs_pr: ., code_pr_url: $url}'
+          done | jq -sc 'unique_by(.docs_pr)')
+          echo "Docs pull requests to merge: $DOCS"
+          echo "docs=$DOCS" >> "$GITHUB_OUTPUT"
+
+  # Merges each docs pull request found above, so the docs go live with the
+  # release. One failed merge does not stop the others.
+  merge-docs:
+    needs: find-docs
+    if: needs.find-docs.outputs.docs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.find-docs.outputs.docs) }}
+    uses: ARTPARK-SAHAI-ORG/calibrate/.github/workflows/docs-merge-shared.yml@main
+    with:
+      docs_pr: ${{ matrix.docs_pr }}
+      code_pr_url: ${{ matrix.code_pr_url }}
+    secrets:
+      DOCS_MERGE_TOKEN: ${{ secrets.DOCS_SYNC_REPO_TOKEN }}
