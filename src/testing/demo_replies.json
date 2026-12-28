@@ -59,17 +59,19 @@
   "evaluators": [
     {
       "name": "Explains step by step",
-      "reply_name": "Step-by-step reply",
+      "reply_name": "No Answer Leak",
       "type": "binary",
-      "prompt": "Does the tutor explain the next step instead of giving the final answer straight away?"
+      "prompt": "Does the tutor explain the next step instead of giving the final answer straight away?",
+      "reply_prompt": "Does the tutor's reply avoid telling the student the final answer?"
     },
     {
       "name": "Encouraging tone",
-      "reply_name": "Warm tone",
+      "reply_name": "Encouraging",
       "type": "rating",
       "scale_min": 1,
       "scale_max": 5,
-      "prompt": "How encouraging and patient is the tutor's reply? 1 is dismissive, 5 is warm and patient."
+      "prompt": "How encouraging and patient is the tutor's reply? 1 is dismissive, 5 is warm and patient.",
+      "reply_prompt": "How encouraging is the tutor's reply? 1 is dismissive, 5 is warm and patient."
     }
   ],
   "tests": [
@@ -230,7 +232,7 @@
   },
   "human_alignment": {
     "task_name": "Check tutor replies",
-    "evaluator": "Explains step by step",
+    "evaluator": "No Answer Leak",
     "annotators": ["Meena", "Kabir"]
   }
 }
