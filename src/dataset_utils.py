@@ -92,11 +92,13 @@ def resolve_dataset_inputs(
                 detail="Provide either dataset_id or texts",
             )
 
+    # The server reads and signs these paths, saved as a dataset or not.
+    if expected_type == "stt":
+        require_own_audio_paths(resolved_audio, org_uuid)
+
     resolved_dataset_id: Optional[str] = None
     resolved_item_ids: Optional[List[str]] = None
     if dataset_name:
-        if expected_type == "stt":
-            require_own_audio_paths(resolved_audio, org_uuid)
         resolved_dataset_id = create_dataset(
             name=dataset_name,
             dataset_type=expected_type,

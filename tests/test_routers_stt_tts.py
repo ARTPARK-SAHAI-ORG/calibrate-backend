@@ -14,6 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def _any_inline_audio_path():
+    """These tests send made-up recording paths; whose recording it is has its own tests."""
+    with patch("dataset_utils.require_own_audio_paths"):
+        yield
+
+
 @pytest.fixture(scope="module")
 def app():
     import main as main_mod

@@ -130,6 +130,22 @@ def test_resolve_dataset_inputs_inline_stt_refuses_other_workspaces_audio(user):
     assert all(d["name"] != "not-made" for d in db.get_all_datasets(user["org_uuid"]))
 
 
+def test_resolve_dataset_inputs_inline_stt_without_a_name_refuses_other_workspaces_audio(user):
+    """A run on inline audio is read and signed by the server, so it is checked too."""
+    theirs = f"s3://test-bucket/stt/media/{uuid.uuid4()}/1.wav"
+    with pytest.raises(HTTPException) as ex:
+        resolve_dataset_inputs(
+            dataset_id=None,
+            org_uuid=user["org_uuid"],
+            user_id=user["user_id"],
+            expected_type="stt",
+            texts=["a"],
+            audio_paths=[theirs],
+        )
+    assert ex.value.status_code == 400
+    assert ex.value.detail == f"`{theirs}` is not a recording uploaded to this workspace"
+
+
 def test_resolve_dataset_inputs_inline_tts_creates_new(user):
     resolved = resolve_dataset_inputs(
         dataset_id=None,
