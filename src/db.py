@@ -1402,6 +1402,18 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+        # A user's own preferences as a JSON object, see USER_PREFERENCES_DEFAULTS.
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN preferences TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            cursor.execute(
+                "ALTER TABLE annotation_jobs ADD COLUMN welcome_seen_at TIMESTAMP DEFAULT NULL"
+            )
+        except sqlite3.OperationalError:
+            pass
+
         # Add is_public and share_token columns for public sharing feature
         for table in ("jobs", "agent_test_jobs", "simulation_jobs"):
             try:
@@ -4126,6 +4138,31 @@ def get_user(user_uuid: str) -> Optional[Dict[str, Any]]:
         if row:
             return dict(row)
         return None
+
+
+USER_PREFERENCES_DEFAULTS: Dict[str, Any] = {
+    "theme": None,
+    "seen_tours": {},
+    "skip_welcome_defaults_question": {},
+}
+
+
+def get_user_preferences(user_uuid: str) -> Dict[str, Any]:
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT preferences FROM users WHERE uuid = ?", (user_uuid,)
+        ).fetchone()
+    stored = json.loads(row["preferences"]) if row and row["preferences"] else {}
+    return {**USER_PREFERENCES_DEFAULTS, **stored}
+
+
+def set_user_preferences(user_uuid: str, preferences: Dict[str, Any]) -> None:
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE users SET preferences = ?, updated_at = CURRENT_TIMESTAMP WHERE uuid = ?",
+            (json.dumps(preferences), user_uuid),
+        )
+        conn.commit()
 
 
 def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
@@ -10484,6 +10521,20 @@ def get_annotation_job_by_token(token: str) -> Optional[Dict[str, Any]]:
         )
         row = cursor.fetchone()
         return _parse_annotation_job_row(row) if row else None
+
+
+def mark_annotation_job_welcome_seen(job_uuid: str) -> Optional[str]:
+    """Stamp `welcome_seen_at` the first time only, and return it."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE annotation_jobs SET welcome_seen_at = COALESCE(welcome_seen_at, CURRENT_TIMESTAMP) WHERE uuid = ?",
+            (job_uuid,),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT welcome_seen_at FROM annotation_jobs WHERE uuid = ?", (job_uuid,)
+        ).fetchone()
+    return row["welcome_seen_at"] if row else None
 
 
 def update_annotation_job_visibility(

@@ -38,6 +38,7 @@ from db import (
     get_simulation_job_by_share_token,
     get_annotation_job_by_token,
     get_annotation_job_by_view_token,
+    mark_annotation_job_welcome_seen,
     get_annotation_task,
     get_org_by_invite_token,
     get_evaluator_ids_for_job,
@@ -1021,6 +1022,7 @@ def _build_annotation_job_payload(
             "comments_enabled": bool(job.get("comments_enabled", 1)),
             "show_rating_scores": bool(job.get("show_rating_scores", 1)),
             "reasoning_mode": job_reasoning_mode,
+            "welcome_seen_at": job.get("welcome_seen_at"),
         },
         "annotator": {
             "uuid": annotator["uuid"] if annotator else None,
@@ -1066,6 +1068,26 @@ def get_public_annotation_job(
     """Get everything you need to render an annotator's labelling job page"""
     job = _resolve_public_annotation_job(token)
     return _build_annotation_job_payload(job, read_only=False)
+
+
+class WelcomeSeenResponse(BaseModel):
+    welcome_seen_at: str = Field(
+        description="When the annotator first closed the welcome window",
+        examples=["2026-12-28 10:15:00"],
+    )
+
+
+@router.post(
+    "/annotation-jobs/{token}/welcome-seen",
+    summary="Mark welcome window seen",
+    response_model=WelcomeSeenResponse,
+)
+def mark_public_annotation_job_welcome_seen(
+    token: str = Path(description="Annotator token for the labelling job"),
+):
+    """Record that the annotator has seen the job's welcome window. Later calls keep the first date."""
+    job = _resolve_public_annotation_job(token)
+    return {"welcome_seen_at": mark_annotation_job_welcome_seen(job["uuid"])}
 
 
 class PublicAnnotationValue(BaseModel):
