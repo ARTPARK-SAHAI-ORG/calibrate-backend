@@ -94,7 +94,10 @@ def _task(client, h, type_="llm"):
 
 
 def _upload(client, h, task, name="rash.jpg", data=b"bytes"):
-    with patch("routers.annotation_tasks.upload_file_to_s3") as store:
+    with patch("routers.annotation_tasks.upload_file_to_s3") as store, patch(
+        "routers.annotation_tasks.generate_presigned_download_url",
+        return_value="https://files.example/signed",
+    ):
         response = client.post(
             f"/annotation-tasks/{task}/files", files={"file": (name, data)}, headers=h
         )
@@ -109,7 +112,7 @@ def test_upload_stores_the_file_and_returns_what_a_message_takes(client, account
     response, store = _upload(client, account, task, name)
     assert response.status_code == 201
     body = response.json()
-    assert set(body) == {"type", "path", "url"} and body["type"] == kind
+    assert body["type"] == kind and body["url"] == "https://files.example/signed"
     assert body["path"].startswith("annotation-files/")
     assert store.call_args.args[3] == body["path"]
 
