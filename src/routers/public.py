@@ -74,7 +74,7 @@ from routers.traces import (
 from auth_utils import get_optional_user_id
 from routers.org_limits import daily_message_limit, effective_limits, record_limit_hit
 from shared_enums import DEFAULT_AGENT_INTERACTION_TYPE, EvaluatorType
-from testing.fake_calibrate_agent import FAKE_RESPONSE
+from testing.fake_calibrate_agent import FAKE_RESPONSE, load_demo, quickstart_reply
 from utils import (
     default_agent_llm_model,
     build_tool_configs,
@@ -1267,13 +1267,17 @@ async def _agent_reply(chat: Dict[str, Any]) -> Dict[str, Any]:
     calls in the trace shape. `stopped_early` is true when it used every tool
     round it is allowed and was cut off before replying. `new_messages` is its
     turn as the next message of the conversation will need it."""
-    if env_bool("FAKE_AI_PROVIDERS", False):
-        return {
-            "response": FAKE_RESPONSE,
-            "tool_calls": [],
-            "new_messages": [{"role": "assistant", "content": FAKE_RESPONSE}],
-        }
     agent = chat["agent"]
+    if env_bool("FAKE_AI_PROVIDERS", False):
+        # With FAKE_AI_DEMO=1 the docs Quickstart's messages get its replies.
+        reply = quickstart_reply(
+            load_demo(), agent_system_prompt(agent.get("config")), chat["messages"][-1]["content"]
+        ) or FAKE_RESPONSE
+        return {
+            "response": reply,
+            "tool_calls": [],
+            "new_messages": [{"role": "assistant", "content": reply}],
+        }
     config = agent.get("config") or {}
     if "llm" in chat:  # set by _prepare_chat_reply for an agent built in Calibrate
         result = await agent_reply(messages=chat["messages"], **chat["llm"])
