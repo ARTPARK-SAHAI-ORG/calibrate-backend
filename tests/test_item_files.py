@@ -299,6 +299,20 @@ def test_run_finishes_when_no_item_can_be_judged(client, account):
     assert [r["value"] for r in run["runs"]] == [{"skipped": True, "reasoning": REASON + "images"}]
 
 
+@pytest.mark.parametrize("reply, kinds", [("Booked.", {"llm", "tool-call"}), ("", {"tool-call"})])
+def test_an_unreadable_item_gives_the_reason_to_every_evaluator_that_fits_it(reply, kinds):
+    from annotation_eval_runner import _split_unjudgeable
+
+    payload = {"chat_history": [_turn("", IMAGE)], "agent_response": reply, "actual_tool_calls": [{"tool": "book"}]}
+    evaluators = [
+        {"uuid": kind, "evaluator_type": kind, "_evaluator_version_id": "v"} for kind in ("llm", "tool-call")
+    ]
+    judged, skipped = _split_unjudgeable([{"uuid": "i", "payload": payload}], evaluators, "job")
+    assert judged == []
+    assert {run["evaluator_id"] for run in skipped} == kinds
+    assert {run["value"]["reasoning"] for run in skipped} == {REASON + "images"}
+
+
 def _data(mime="image/jpeg", body=b"bytes"):
     return f"data:{mime};base64,{base64.b64encode(body).decode()}"
 

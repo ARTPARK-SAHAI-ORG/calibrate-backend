@@ -55,6 +55,7 @@ from utils import (
     get_s3_output_config,
     is_job_timed_out,
     is_tool_call_row,
+    item_has_reply,
     why_evaluators_cannot_run,
     judge_turn,
     kill_process_group,
@@ -341,8 +342,9 @@ def _build_llm_dataset(
         "evaluator_variables"?: { "<evaluator_uuid>": { "<var>": <value>, ... } } }
     `agent_response` may also be `{content, label?, versions?}`; the judge sees only `content`.
 
-    A tool-call row may also carry `expected_tool_calls` / `actual_tool_calls`
-    and goes as a `tool_call_judge` case. A row no evaluator fits is skipped.
+    A row a tool-call evaluator judges may also carry `expected_tool_calls` /
+    `actual_tool_calls` and goes as a `tool_call_judge` case, with every
+    evaluator that fits it. A row no evaluator fits is skipped.
 
     `evaluator_variables` lets each item supply per-evaluator `{{variable}}`
     values for evaluators whose prompts contain placeholders. Values are
@@ -355,7 +357,9 @@ def _build_llm_dataset(
     out: List[Dict[str, Any]] = []
     for it in items:
         row_is_tool_call = is_tool_call_row(it)
-        row_evaluators = evaluators_fitting_row(evaluators_resolved, row_is_tool_call)
+        row_evaluators = evaluators_fitting_row(
+            evaluators_resolved, row_is_tool_call, item_has_reply(it)
+        )
         if not row_evaluators:
             continue
         payload = _payload_dict(it)
@@ -471,7 +475,9 @@ def _build_llm_general_dataset(
     out: List[Dict[str, Any]] = []
     for it in items:
         row_is_tool_call = is_tool_call_row(it)
-        row_evaluators = evaluators_fitting_row(evaluators_resolved, row_is_tool_call)
+        row_evaluators = evaluators_fitting_row(
+            evaluators_resolved, row_is_tool_call, item_has_reply(it)
+        )
         if not row_evaluators:
             continue
         payload = _payload_dict(it)
@@ -829,7 +835,9 @@ def _parse_results_general(
     sent = {
         (it["uuid"], ev["uuid"])
         for it in items
-        for ev in evaluators_fitting_row(evaluators_resolved, is_tool_call_row(it))
+        for ev in evaluators_fitting_row(
+            evaluators_resolved, is_tool_call_row(it), item_has_reply(it)
+        )
     }
     runs = _parse_results_stt(output_dir, evaluators_resolved, job_uuid)
     return [r for r in runs if (r["item_id"], r["evaluator_id"]) in sent]
@@ -1119,7 +1127,9 @@ def _split_unjudgeable(
                 "value": {"skipped": True, "reasoning": reason},
                 "status": "completed",
             }
-            for ev in evaluators_fitting_row(evaluators_resolved, is_tool_call_row(item))
+            for ev in evaluators_fitting_row(
+                evaluators_resolved, is_tool_call_row(item), item_has_reply(item)
+            )
         ]
     return judged, skipped_runs
 
