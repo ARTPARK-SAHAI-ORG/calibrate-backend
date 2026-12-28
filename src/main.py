@@ -471,7 +471,7 @@ def _build_public_openapi() -> Dict[str, Any]:
             "type": "apiKey",
             "in": "header",
             "name": "X-API-Key",
-            "description": "Workspace API key. Create one under Workspace settings → API keys.",
+            "description": "Workspace API key. Create one under Your workspace → API keys.",
         }
     }
 

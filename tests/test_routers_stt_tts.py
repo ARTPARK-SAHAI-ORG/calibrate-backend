@@ -1539,7 +1539,7 @@ def test_stt_run_fails_with_the_unreadable_keys_message():
 
     from routers.stt import STTEvaluationRequest, run_evaluation_task
 
-    message = "Your saved provider keys cannot be read. Add them again in Workspace settings."
+    message = "Your saved provider keys cannot be read. Add them again under Your workspace → Bring your own keys (BYOK)."
     job, _ = _eval_job("stt-eval", {"evaluators": []})
     with patch("routers.stt.provider_env", side_effect=RuntimeError(message)), \
             patch("routers.stt.subprocess.Popen") as popen, \
