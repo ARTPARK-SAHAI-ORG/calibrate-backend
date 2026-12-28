@@ -155,6 +155,7 @@ def test_public_api_docs_are_unauthenticated_and_filtered(client, monkeypatch):
     assert {p: sorted(ops) for p, ops in paths.items() if p.startswith("/datasets")} == {
         "/datasets": ["post"],
         "/datasets/{dataset_id}": ["get"],
+        "/datasets/{dataset_id}/items": ["post"],
         "/datasets/{dataset_id}/items/upload": ["post"],
     }
     # personas + scenarios are simulation-only; deferred with simulations.

@@ -695,6 +695,23 @@ actions:
         description: |
           Get one dataset in the caller's org with all of its items, each with
           a download link for its audio (STT) and its text.
+  - target: $.paths['/datasets/{dataset_id}/items'].post
+    update:
+      x-speakeasy-group: datasets
+      x-speakeasy-name-override: add_items
+      x-speakeasy-mcp:
+        name: add-dataset-items
+        title: Bulk create dataset items
+        scopes: [write]
+        readOnlyHint: false
+        destructiveHint: false
+        idempotentHint: false
+        openWorldHint: true
+        description: |
+          Append up to 1000 items to a dataset in the caller's org. A TTS item
+          has only text. An STT item needs an audio_path (s3:// URI) and its
+          ground-truth transcript. To add audio from a WAV file, use
+          upload-dataset-item instead.
   - target: $.paths['/datasets/{dataset_id}/items/upload'].post
     update:
       x-speakeasy-group: datasets

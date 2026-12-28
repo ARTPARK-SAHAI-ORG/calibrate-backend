@@ -1,4 +1,4 @@
-"""API-key access to STT datasets: reading one and uploading an audio item."""
+"""API-key access to datasets: creating, reading, adding items and uploading audio."""
 
 from __future__ import annotations
 
@@ -223,3 +223,37 @@ def test_wav_with_zero_sample_rate_is_refused(tmp_path):
     path.write_bytes(bytes(data))
     with pytest.raises(ValueError):
         datasets_router._wav_duration_seconds(str(path))
+
+
+def test_api_key_adds_tts_text_to_its_own_dataset(client, uploads):
+    h = _signup(client)
+    key = _api_key(client, h)
+    ds = _dataset(client, key, "tts")
+
+    resp = client.post(
+        f"/datasets/{ds}/items", json=[{"text": " one "}, {"text": "two"}], headers=key
+    )
+
+    assert resp.status_code == 201, resp.text
+    assert [(i["text"], i["order_index"]) for i in resp.json()] == [("one", 0), ("two", 1)]
+    assert client.get(f"/datasets/{ds}", headers=h).json()["item_count"] == 2
+
+
+def test_api_key_cannot_add_items_to_another_workspace(client, uploads):
+    h = _signup(client)
+    other_ds = _dataset(client, h, "tts")
+    key = _api_key(client, _signup(client))
+
+    resp = client.post(f"/datasets/{other_ds}/items", json=[{"text": "x"}], headers=key)
+
+    assert resp.status_code == 403
+    assert "organization_uuid" not in resp.json()
+    assert client.get(f"/datasets/{other_ds}", headers=h).json()["item_count"] == 0
+
+
+def test_bulk_add_items_is_in_the_public_spec(client):
+    paths = client.get("/public-api/openapi.json").json()["paths"]
+    op = paths["/datasets/{dataset_id}/items"]["post"]
+    assert op["summary"] == "Bulk create dataset items"
+    examples = op["requestBody"]["content"]["application/json"]["examples"]
+    assert examples["tts"]["value"][0].keys() == {"text"}
