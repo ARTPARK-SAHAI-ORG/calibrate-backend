@@ -4501,7 +4501,7 @@ def mark_email_verified(user_uuid: str, password_hash: Optional[str] = None) -> 
 # the daily chat reply limit of an agent that sets none of its own.
 # The highest daily message limit a workspace may set, unless an admin sets
 # another for it. A new workspace's default starts at it.
-DEFAULT_MAX_CHAT_REPLIES_PER_DAY = env_int("DEFAULT_MAX_CHAT_REPLIES_PER_DAY", 200)
+DEFAULT_MAX_CHAT_REPLIES_PER_DAY = env_int("DEFAULT_MAX_CHAT_REPLIES_PER_DAY", 250)
 
 # The settings section for talking to an agent, on a workspace and on an agent's config.
 TALK_TO_AGENT_KEY = "talk_to_agent"
